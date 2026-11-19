@@ -13,7 +13,7 @@ import cv2
 import torch
 from PIL import Image
 
-from baseline_exports import save_baselines
+from baseline_exports import save_baselines, start_ffmpeg_thumbnail
 from human_detector import HumanDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from target_metrics import PRESET_WEIGHTS, score_candidates, tenengrad_sharpness
 
@@ -100,8 +100,15 @@ class AestheticScorer:
 
     def _score_image(self, image, label):
         pixels = self.processor(images=image, return_tensors='pt').pixel_values
-        with torch.inference_mode():
-            score = self.model(pixels.to(self.device, dtype=torch.float32)).logits.squeeze().item()
+        # TF32 matrix math on NVIDIA GPUs (RTX 30 series and newer): ~1.5x faster, scores
+        # change by ~0.002. The flag is global, so it is restored to keep YOLO unchanged.
+        tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            with torch.inference_mode():
+                score = self.model(pixels.to(self.device, dtype=torch.float32)).logits.squeeze().item()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = tf32
         if not math.isfinite(score):
             raise ValueError(f'Non-finite aesthetic score for {label}')
         return score
@@ -168,6 +175,7 @@ def run(args):
         if not scene:
             (output / 'best_target').mkdir()
         print(f'Results folder: {output.resolve()}', flush=True)
+        thumbnail = start_ffmpeg_thumbnail(source, output, source_frame_count)
         model_path = Path(args.model)
         if not model_path.is_absolute() and (PROJECT_DIR / model_path).is_file():
             model_path = PROJECT_DIR / model_path
@@ -328,7 +336,7 @@ def run(args):
         f'<p>Ranking: {"Scene" if scene else html.escape(ranking_preset)}.</p><main>'
         + ''.join(cards) + '</main></html>', encoding='utf-8',
     )
-    baselines = save_baselines(source, output, candidates, source_frame_count, full_frames)
+    baselines = save_baselines(source, output, candidates, source_frame_count, full_frames, thumbnail)
     summary.update(status='complete', selected_count=len(best), metric_weights=weights,
                    baselines=baselines)
     summary_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')

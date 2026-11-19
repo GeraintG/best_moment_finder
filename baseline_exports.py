@@ -4,8 +4,25 @@ import math
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
+
+AESTHETIC_PATH = 'baselines/aesthetic_only/top_1.png'
+FFMPEG_PATH = 'baselines/ffmpeg_thumbnail/top_1.png'
+
+
+def start_ffmpeg_thumbnail(source, output, frame_count):
+    """Run the FFmpeg baseline in the background while the video is analysed.
+
+    It does not depend on the ranking, and on 4K video it takes about as long as the
+    analysis itself, so running it alongside saves that time. Returns a Future.
+    """
+    (output / FFMPEG_PATH).parent.mkdir(parents=True)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(ffmpeg_thumbnail, source, output / FFMPEG_PATH, frame_count)
+    executor.shutdown(wait=False)  # the thread ends when FFmpeg is done
+    return future
 
 
 def ffmpeg_thumbnail(source, destination, frame_count):
@@ -52,16 +69,18 @@ def ffmpeg_thumbnail(source, destination, frame_count):
             'batch_size': batch_size, 'scope': 'whole_video'}
 
 
-def save_baselines(source, output, candidates, frame_count, frames=None):
+def save_baselines(source, output, candidates, frame_count, frames=None, thumbnail=None):
     """Reuse the existing aesthetic scores and export one image per method.
 
     ``frames`` maps frame index -> full-quality decoded frame; when the top frame is
     available it is written as PNG (candidate images themselves are JPEG previews).
+    ``thumbnail`` is the Future from ``start_ffmpeg_thumbnail``; it is started here if
+    the caller did not start it earlier.
     """
-    aesthetic_path = 'baselines/aesthetic_only/top_1.png'
-    ffmpeg_path = 'baselines/ffmpeg_thumbnail/top_1.png'
+    if thumbnail is None:
+        thumbnail = start_ffmpeg_thumbnail(source, output, frame_count)
+    aesthetic_path, ffmpeg_path = AESTHETIC_PATH, FFMPEG_PATH
     (output / aesthetic_path).parent.mkdir(parents=True)
-    (output / ffmpeg_path).parent.mkdir(parents=True)
 
     # Use the raw score: percentile clipping can tie different aesthetic scores.
     top = min(candidates, key=lambda candidate: (-candidate['aesthetic_score'], candidate['frame_index']))
@@ -78,7 +97,7 @@ def save_baselines(source, output, candidates, frame_count, frames=None):
     }}
 
     try:
-        thumbnail = ffmpeg_thumbnail(source, output / ffmpeg_path, frame_count)
+        thumbnail = thumbnail.result()
     except (ImportError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             lines = error.stderr.decode(errors='replace').strip().splitlines()
