@@ -1,4 +1,4 @@
-"""Human detection for images and videos using Ultralytics YOLO."""
+"""Subject detection (people, animals, vehicles) for images and videos using Ultralytics YOLO."""
 
 from __future__ import annotations
 
@@ -18,6 +18,15 @@ OUTPUT_DIR = PROJECT_DIR / "output"
 
 IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 VIDEO_EXTENSIONS = {".avi", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
+
+# Subjects the app can follow: people, animals and vehicles, the usual main subjects of
+# casual phone videos. Other COCO classes (cups, chairs, phones...) are left out so they
+# do not crowd the subject list.
+SUBJECT_CLASS_NAMES = (
+    "person",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
+    "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+)
 
 
 def _freeze_lost_tracks() -> None:
@@ -97,19 +106,49 @@ def _scale_gmc_to_frame() -> None:
 _scale_gmc_to_frame()
 
 
+def _match_same_class_only() -> None:
+    """Never link a track to a detection of another class.
+
+    Ultralytics matches tracks to boxes by overlap only and then takes the new box's
+    class, so with several classes a person standing in front of a car could continue
+    as the car (seen on top_gear.mp4 and mercedes.mp4). Pairs of different classes get
+    the "no overlap" cost instead. With one class (people only) nothing changes.
+    """
+    from ultralytics.trackers.utils import matching
+
+    original = matching.iou_distance
+    if getattr(original, "_vmf_same_class", False):
+        return
+
+    def iou_distance(atracks, btracks):
+        cost = original(atracks, btracks)
+        if len(atracks) and len(btracks) and hasattr(atracks[0], "cls") and hasattr(btracks[0], "cls"):
+            a = np.array([float(track.cls) for track in atracks])
+            b = np.array([float(track.cls) for track in btracks])
+            cost[a[:, None] != b[None, :]] = 1.0
+        return cost
+
+    iou_distance._vmf_same_class = True
+    matching.iou_distance = iou_distance
+
+
+_match_same_class_only()
+
+
 @dataclass(frozen=True)
 class Detection:
-    """A detected person in pixel coordinates."""
+    """A detected subject in pixel coordinates."""
 
     x1: int
     y1: int
     x2: int
     y2: int
     confidence: float
+    label: str = "person"
 
 
-class HumanDetector:
-    """Detect people and draw bounding boxes around them."""
+class SubjectDetector:
+    """Detect subjects (SUBJECT_CLASS_NAMES) and draw bounding boxes around them."""
 
     def __init__(
         self,
@@ -123,23 +162,18 @@ class HumanDetector:
         self.model = YOLO(model)
         self.confidence = confidence
         self.device = device
-        self.person_class_id = self._find_person_class_id(self.model.names)
-
-    @staticmethod
-    def _find_person_class_id(names: dict[int, str] | list[str]) -> int:
-        items = names.items() if isinstance(names, dict) else enumerate(names)
-        for class_id, name in items:
-            if name.lower() == "person":
-                return int(class_id)
-        raise ValueError("The selected model does not contain a 'person' class")
+        names = self.model.names.items() if isinstance(self.model.names, dict) else enumerate(self.model.names)
+        self.subject_class_ids = [int(i) for i, name in names if name.lower() in SUBJECT_CLASS_NAMES]
+        if not self.subject_class_ids:
+            raise ValueError("The selected model has none of the subject classes")
 
     def detect_frame(
         self, frame: np.ndarray
     ) -> tuple[np.ndarray, list[Detection]]:
-        """Return a copy of a frame with person boxes and its detections."""
+        """Return a copy of a frame with subject boxes and its detections."""
         result = self.model.predict(
             source=frame,
-            classes=[self.person_class_id],
+            classes=self.subject_class_ids,
             conf=self.confidence,
             device=self.device,
             verbose=False,
@@ -149,9 +183,10 @@ class HumanDetector:
         if result.boxes is not None:
             coordinates = result.boxes.xyxy.cpu().numpy()
             confidences = result.boxes.conf.cpu().numpy()
-            for coordinates_for_box, score in zip(coordinates, confidences):
+            class_ids = result.boxes.cls.int().cpu().tolist()
+            for coordinates_for_box, score, class_id in zip(coordinates, confidences, class_ids):
                 x1, y1, x2, y2 = (int(value) for value in coordinates_for_box)
-                detections.append(Detection(x1, y1, x2, y2, float(score)))
+                detections.append(Detection(x1, y1, x2, y2, float(score), self.model.names[class_id]))
 
         return self.draw_detections(frame, detections), detections
 
@@ -165,7 +200,7 @@ class HumanDetector:
             top_left = (detection.x1, detection.y1)
             bottom_right = (detection.x2, detection.y2)
             cv2.rectangle(annotated, top_left, bottom_right, (0, 255, 0), 2)
-            label = f"person {detection.confidence:.2f}"
+            label = f"{detection.label} {detection.confidence:.2f}"
             label_y = max(detection.y1 - 8, 20)
             cv2.putText(
                 annotated,
@@ -180,7 +215,7 @@ class HumanDetector:
         return annotated
 
     def process_image(self, input_path: Path, output_path: Path) -> int:
-        """Detect people in an image, save it, and return the detection count."""
+        """Detect subjects in an image, save it, and return the detection count."""
         image = cv2.imread(str(input_path))
         if image is None:
             raise ValueError(f"Could not read image: {input_path}")
@@ -192,7 +227,7 @@ class HumanDetector:
         return len(detections)
 
     def process_video(self, input_path: Path, output_path: Path) -> int:
-        """Detect people in every video frame and return the total box count."""
+        """Detect subjects in every video frame and return the total box count."""
         capture = cv2.VideoCapture(str(input_path))
         if not capture.isOpened():
             raise ValueError(f"Could not open video: {input_path}")
@@ -262,17 +297,17 @@ class HumanDetector:
 
         if suffix in IMAGE_EXTENSIONS:
             count = self.process_image(source, destination)
-            print(f"Detected {count} person(s).")
+            print(f"Detected {count} subject(s).")
         else:
             count = self.process_video(source, destination)
-            print(f"Drew {count} person box(es) across all video frames.")
+            print(f"Drew {count} subject box(es) across all video frames.")
 
         return destination
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Detect people in an image or video with YOLO."
+        description="Detect people, animals and vehicles in an image or video with YOLO."
     )
     parser.add_argument(
         "input", help="Filename inside input/, or an explicit image/video path"
@@ -301,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    detector = HumanDetector(
+    detector = SubjectDetector(
         model=args.model,
         confidence=args.confidence,
         device=args.device,

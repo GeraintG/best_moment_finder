@@ -1,4 +1,4 @@
-"""Track one person and rank video frames with target-aware quality metrics."""
+"""Track one subject (person, animal or vehicle) and rank video frames with target-aware quality metrics."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 from baseline_exports import save_baselines, start_ffmpeg_thumbnail
-from human_detector import HumanDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
+from subject_detector import SubjectDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from target_metrics import PRESET_WEIGHTS, score_candidates, tenengrad_sharpness
 
 # Scores are computed from the decoded frame in memory, so candidate images are only for
@@ -179,8 +179,8 @@ def run(args):
         model_path = Path(args.model)
         if not model_path.is_absolute() and (PROJECT_DIR / model_path).is_file():
             model_path = PROJECT_DIR / model_path
-        detector = None if scene or scan is not None else HumanDetector(model=str(model_path), confidence=args.confidence, device=args.device)
-        # One ID, or several IDs chosen together in the app (one person split at hard cuts).
+        detector = None if scene or scan is not None else SubjectDetector(model=str(model_path), confidence=args.confidence, device=args.device)
+        # One ID, or several IDs chosen together in the app (one subject split into several entries).
         target_ids = args.target_id
         if target_ids is not None and not isinstance(target_ids, (list, tuple, set)):
             target_ids = [target_ids]
@@ -203,13 +203,13 @@ def run(args):
                 success, frame = capture.read()
                 if not success:
                     break
-                people = []
+                subjects = []
                 if scan is not None and not scene:
-                    people = [track['frames'][frame_index] for track in scan['tracks'] if frame_index in track['frames']]
+                    subjects = [track['frames'][frame_index] for track in scan['tracks'] if frame_index in track['frames']]
                 elif not scene:
                     result = detector.model.track(
                         source=frame, persist=True, tracker=str(PROJECT_DIR / 'botsort_reid.yaml'),
-                        classes=[detector.person_class_id], conf=args.confidence,
+                        classes=detector.subject_class_ids, conf=args.confidence,
                         device=args.device, verbose=False,
                     )[0]
                     if result.boxes is not None and result.boxes.id is not None:
@@ -218,20 +218,20 @@ def run(args):
                             result.boxes.conf.cpu().tolist(),
                         ):
                             x1, y1, x2, y2 = map(int, box)
-                            people.append(dict(frame_index=frame_index, timestamp_seconds=timestamp,
+                            subjects.append(dict(frame_index=frame_index, timestamp_seconds=timestamp,
                                                track_id=track_id, x1=x1, y1=y1, x2=x2, y2=y2,
                                                confidence=confidence))
-                if not scene and target_ids is None and people:
-                    locked = max(people, key=lambda p: (p['x2']-p['x1'])*(p['y2']-p['y1']))['track_id']
+                if not scene and target_ids is None and subjects:
+                    locked = max(subjects, key=lambda p: (p['x2']-p['x1'])*(p['y2']-p['y1']))['track_id']
                     target_ids = {locked}
-                    print(f'Locked target ID {locked} (largest person at first detection).', flush=True)
+                    print(f'Locked target ID {locked} (largest subject at first detection).', flush=True)
                 target = None
-                for person in people:
-                    is_target = target_ids is not None and person['track_id'] in target_ids
-                    writer.writerow({**person, 'is_target': is_target})
+                for subject in subjects:
+                    is_target = target_ids is not None and subject['track_id'] in target_ids
+                    writer.writerow({**subject, 'is_target': is_target})
                     # If two chosen IDs share a frame, follow the larger box.
-                    if is_target and (target is None or _area(person) > _area(target)):
-                        target = person
+                    if is_target and (target is None or _area(subject) > _area(target)):
+                        target = subject
                 target_presence.append(target is not None)
                 if scene or target is not None:
                     target_frames += int(target is not None)
@@ -324,7 +324,7 @@ def run(args):
                      + (f'Visibility {candidate["visibility_score"]:.3f} · '
                         f'Composition {candidate["composition_score"]:.3f} · ' if not scene else '') +
                      f'{candidate["timestamp_seconds"]:.2f}s · Frame {candidate["frame_index"]}'
-                     + (f' · Person ID {target_label}' if not scene else '') + '</figcaption>'
+                     + (f' · Subject ID {target_label}' if not scene else '') + '</figcaption>'
                      + (f'<details><summary>Show target box</summary><a href="{target_filename}"><img src="{target_filename}" alt="Target ID {target_label}"></a></details>' if not scene else '') + '</figure>')
     save_csv(output / 'best_frames.csv', best, ['rank'] + fields)
     (output / 'index.html').write_text(
@@ -355,7 +355,7 @@ def build_parser():
     parser.add_argument('--device', default='cpu', help='YOLO device, e.g. cpu or mps')
     parser.add_argument('--aesthetic-device', default='cpu', choices=['cpu', 'mps', 'cuda'])
     parser.add_argument('--confidence', type=float, default=0.25)
-    parser.add_argument('--target-id', type=int, help='Specific track ID; otherwise lock first largest person')
+    parser.add_argument('--target-id', type=int, help='Specific track ID; otherwise lock first largest subject')
     parser.add_argument('--sample-seconds', type=float, default=0.5)
     parser.add_argument('--top-k', type=int, default=5)
     parser.add_argument('--min-gap', type=float, default=1.0, help='Seconds between selected frames')

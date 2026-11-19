@@ -1,15 +1,15 @@
 # Video Moment Finder
 
-Find still frames in a video. YOLO26 detects people, while BoT-SORT with ReID
-tracks them for subject selection. Aesthetic Predictor V2.5 scores each
+Find still frames in a video. YOLO26 detects people, animals and vehicles, while
+BoT-SORT with ReID tracks them for subject selection. Aesthetic Predictor V2.5 scores each
 candidate's overall look; subject rankings also consider sharpness,
 visibility, and composition.
 
 ## Setup (Windows)
 
 ```powershell
-git clone https://github.com/Mike-HXW/CIS5810_VideoMomentFinder.git
-cd CIS5810_VideoMomentFinder
+git clone https://github.com/GeraintG/best_moment_finder.git
+cd best_moment_finder
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
@@ -43,14 +43,15 @@ Put `test.mp4` in `input/` or pass a path to your video.
 
 ```powershell
 python moment_finder.py test.mp4 --top-k 5
-python human_detector.py test.mp4
+python subject_detector.py test.mp4
 ```
 
 `moment_finder.py` ranks frames. Use `--ranking-preset clear-subject` to give
 sharpness more weight, or `--help` for the other presets and settings.
-`human_detector.py` draws person boxes on an image or video.
-The command-line ranking defaults to tracking the largest person at the first
-detection. Tracking settings are in `botsort_reid.yaml`; ReID uses YOLO features
+`subject_detector.py` draws labelled boxes around people, animals and vehicles on an
+image or video.
+The command-line ranking defaults to tracking the largest subject (person, animal or
+vehicle) at the first detection. Tracking settings are in `botsort_reid.yaml`; ReID uses YOLO features
 when compatible (`with_reid: True`, `model: auto`).
 
 ## Outputs and baselines
@@ -77,25 +78,67 @@ From the project folder with `.venv` active, run `python app.py` and open the
 URL printed in the terminal (normally `http://127.0.0.1:7860`).
 
 Upload a video or select one from `input/`. To rank the whole frame, keep
-**Entire scene** and click **Analyze video**; no person scan is needed. To follow
-a person, click **Find people**, pick a person, then click **Analyze video**.
+**Entire scene** and click **Analyze video**; no subject scan is needed. To follow
+a person, animal or vehicle, click **Find subjects**, pick an entry (for example
+"Dog 3"), then click **Analyze video**.
 
-For a selected person, choose **Balanced**, **Clear subject**, **Subject fully
+For a selected subject, choose **Balanced**, **Clear subject**, **Subject fully
 shown**, or **Best-looking scene**. The gallery shows frames, timestamps, scores,
 and the output folder.
 
-A person who leaves the frame and comes back to about the same spot within
+A subject that leaves the frame and comes back to about the same spot within
 `track_buffer` frames (90, about 3 s at 30 fps) keeps the same ID; see
 [Re-entry compensation](#re-entry-compensation-keeping-one-id-when-the-camera-turns-away).
-If one person still shows up as several entries, click all of them to treat them as
-one person (click again to remove).
+If one subject still shows up as several entries, click all of them to treat them as
+one subject (click again to remove).
+
+## Subjects: people, animals and vehicles
+
+The app serves casual phone videos, so it follows the usual main subjects of those
+videos: 19 of YOLO's 80 COCO classes, listed in `SUBJECT_CLASS_NAMES` in
+`subject_detector.py`.
+
+| Group | Classes |
+|---|---|
+| People | person |
+| Animals | bird, cat, dog, horse, sheep, cow, elephant, bear, zebra, giraffe |
+| Vehicles | bicycle, car, motorcycle, airplane, bus, train, truck, boat |
+
+Objects such as cups, chairs and phones are left out: they are rarely the subject of a
+moment and would crowd the list. To follow another COCO class, add its name to
+`SUBJECT_CLASS_NAMES`. Animals outside COCO (rabbits, hamsters, fish) are not detected
+or get the wrong label.
+
+One scan finds all 19 classes. YOLO scores every class for each frame anyway, so this
+costs no extra time. Each entry is labelled with the class it has in most frames,
+because a track can be labelled differently in a few frames (for example dog/cat).
+
+**Tracks never switch class.** Ultralytics links a track to a new box by overlap only
+and then takes that box's class, so a person standing in front of a car could
+continue as the car. `_match_same_class_only()` in `subject_detector.py` blocks links
+between different classes. Measured on the 5 test videos with people (person scan vs.
+subject scan with this fix):
+
+| Video | Person entries unchanged | New entries |
+|---|---|---|
+| `person_in_out.mp4` | 3/3 | none |
+| `kongfu.mp4` | 6/6 | 3 false detections of 1 frame each (horse, boat, dog) |
+| `crowded_people.mp4` | 81/81 | 2 false detections of 2 and 6 frames (train, horse) |
+| `mercedes.mp4` | 45/45 | 18: the 3 main cars (recommended), plus short or false ones (cars, truck, bus, dog, cat, giraffe) |
+| `top_gear.mp4` | 8/8 | the car, recommended |
+
+False detections are short and small, so they are never recommended and only appear
+under **Show more**.
+
+Without the fix, 7 person entries in `mercedes.mp4` and 1 in `top_gear.mp4` changed
+(people were joined to car boxes). Scan time did not change.
 
 ## Re-entry compensation: keeping one ID when the camera turns away
 
 A common way to film on a phone is to turn away from a person for a few seconds and
 then turn back. Out of the box, the tracker gives that person a new ID every time,
 so one person is split into several entries. `_freeze_lost_tracks()` in
-`human_detector.py` fixes this. It patches the tracker when the module is imported,
+`subject_detector.py` fixes this. It patches the tracker when the module is imported,
 so the person scan and `moment_finder.py` both use it. It adds no computation.
 
 ### How the tracker links people across frames

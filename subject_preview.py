@@ -1,15 +1,17 @@
-"""Scan a video once and prepare selectable person tracks."""
+"""Scan a video once and prepare selectable subject tracks (people, animals, vehicles)."""
+
+from collections import Counter
 
 import cv2
 import numpy as np
 
-from human_detector import HumanDetector, PROJECT_DIR
+from subject_detector import SubjectDetector, PROJECT_DIR
 
 
 def scan_subjects(source, model, device, confidence):
     capture = cv2.VideoCapture(str(source))
     fps = capture.get(cv2.CAP_PROP_FPS)
-    detector = HumanDetector(model=model, confidence=confidence, device=device)
+    detector = SubjectDetector(model=model, confidence=confidence, device=device)
     tracks = {}
     index = 0
     while True:
@@ -18,13 +20,14 @@ def scan_subjects(source, model, device, confidence):
             break
         result = detector.model.track(
             source=frame, persist=True, tracker=str(PROJECT_DIR / 'botsort_reid.yaml'),
-            classes=[detector.person_class_id], conf=confidence, device=device, verbose=False,
+            classes=detector.subject_class_ids, conf=confidence, device=device, verbose=False,
         )[0]
         height, width = frame.shape[:2]
         if result.boxes is not None and result.boxes.id is not None:
-            for box, track_id, score in zip(result.boxes.xyxy.cpu().tolist(),
-                                             result.boxes.id.int().cpu().tolist(),
-                                             result.boxes.conf.cpu().tolist()):
+            for box, track_id, score, class_id in zip(result.boxes.xyxy.cpu().tolist(),
+                                                       result.boxes.id.int().cpu().tolist(),
+                                                       result.boxes.conf.cpu().tolist(),
+                                                       result.boxes.cls.int().cpu().tolist()):
                 x1, y1, x2, y2 = map(int, box)
                 x1, x2 = max(0, x1), min(width, x2)
                 y1, y2 = max(0, y1), min(height, y2)
@@ -32,12 +35,13 @@ def scan_subjects(source, model, device, confidence):
                     continue
                 area = (x2 - x1) * (y2 - y1) / (width * height)
                 track = tracks.setdefault(track_id, {'frames': {}, 'areas': [], 'scores': [],
-                                                      'preview_quality': -1})
+                                                      'classes': Counter(), 'preview_quality': -1})
                 track['frames'][index] = {'frame_index': index, 'timestamp_seconds': index / fps,
                     'track_id': track_id, 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2,
                     'confidence': score}
                 track['areas'].append(area)
                 track['scores'].append(score)
+                track['classes'][class_id] += 1
                 margin = min(x1, y1, width - x2, height - y2) / min(width, height)
                 quality = area * score * (0.5 + min(0.5, margin / 0.06))
                 if quality > track['preview_quality']:
@@ -50,6 +54,8 @@ def scan_subjects(source, model, device, confidence):
     capture.release()
     for track_id, track in tracks.items():
         track['id'] = track_id
+        # A track can be labelled differently in a few frames (dog/cat); use the usual one.
+        track['label'] = detector.model.names[track.pop('classes').most_common(1)[0][0]].capitalize()
         track['size'] = float(np.percentile(track.pop('areas'), 75))
         track['confidence'] = float(np.median(track.pop('scores')))
         track['seconds'] = len(track['frames']) / fps

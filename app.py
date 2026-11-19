@@ -12,7 +12,7 @@ from pathlib import Path
 import gradio as gr
 import torch
 
-from human_detector import INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
+from subject_detector import INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from moment_finder import run
 from subject_preview import scan_subjects
 
@@ -162,7 +162,7 @@ def _source_key(source_mode, uploaded_video, input_video):
 
 
 def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, confidence, cache):
-    """Scan the chosen video for people (runs when the user clicks Find people)."""
+    """Scan the chosen video for subjects (runs when the user clicks Find subjects)."""
     cache = dict(cache or {})
     empty = (None, None, [], [], SCENE_LABEL, gr.update(visible=False), cache)
     key = _source_key(source_mode, uploaded_video, input_video)
@@ -190,25 +190,26 @@ def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, conf
     scan['recommended_ids'] = [track['id'] for track in recommended]
     scan['more_ids'] = [track['id'] for track in more]
     def gallery_items(tracks):
-        return [(track['preview'], f"Person {track['id']} · {track['seconds']:.1f}s") for track in tracks]
+        return [(track['preview'], f"{track['label']} {track['id']} · {track['seconds']:.1f}s") for track in tracks]
     return (scan, None, gallery_items(recommended), gallery_items(more), SCENE_LABEL,
             gr.update(visible=bool(more)), cache)
 
 
 def reset_subjects():
-    """A new video (or source tab) starts as Entire scene with no people listed."""
+    """A new video (or source tab) starts as Entire scene with no subjects listed."""
     return None, None, [], [], SCENE_LABEL, gr.update(visible=False)
 
 
 def select_subject(scan, chosen, group, evt: gr.SelectData):
-    """Clicking a person adds or removes them; several entries are treated as one subject
-    (tracks are split at hard cuts, so one person can appear as several entries)."""
-    person_id = scan[group][evt.index]
-    chosen = [p for p in (chosen or []) if p != person_id] + ([] if person_id in (chosen or []) else [person_id])
+    """Clicking an entry adds or removes it; several entries are treated as one subject
+    (one subject can appear as several entries, e.g. after leaving the frame)."""
+    subject_id = scan[group][evt.index]
+    chosen = [s for s in (chosen or []) if s != subject_id] + ([] if subject_id in (chosen or []) else [subject_id])
     if not chosen:
         return None, SCENE_LABEL
-    names = ' + '.join(f'Person {p}' for p in chosen)
-    hint = ' (treated as one person)' if len(chosen) > 1 else ''
+    labels = {track['id']: track['label'] for track in scan['tracks']}
+    names = ' + '.join(f'{labels[s]} {s}' for s in chosen)
+    hint = ' (treated as one subject)' if len(chosen) > 1 else ''
     return chosen, f'{names} selected{hint} · click again to remove'
 
 
@@ -260,13 +261,13 @@ def analyze_video(
             raise ValueError('Choose a video before starting the analysis.')
         scene = selected_subject is None
         if scene:
-            # Entire scene needs no person scan; reuse a finished one's copied source if present.
+            # Entire scene needs no subject scan; reuse a finished one's copied source if present.
             scan_ok = scan is not None and scan.get('origin') == current
             source = Path(scan['source']) if scan_ok else _resolve_source(source_mode, uploaded_video, input_video)
             scan = None
         else:
             if scan is None or scan.get('origin') != current:
-                raise ValueError('Click "Find people" for this video and choose a person first.')
+                raise ValueError('Click "Find subjects" for this video and choose a subject first.')
             source = Path(scan['source'])
         args = argparse.Namespace(
             input=str(source),
@@ -344,20 +345,20 @@ def build_app() -> gr.Blocks:
                         refresh_button = gr.Button("Refresh input folder", variant="secondary")
 
                 gr.Markdown('### Choose a subject')
-                gr.Markdown('Analyze the entire scene, or click Find people to choose a person.')
+                gr.Markdown('Analyze the entire scene, or click Find subjects to choose a person, animal or vehicle.')
                 with gr.Row():
                     entire_scene = gr.Button('Entire scene', variant='secondary')
-                    find_people = gr.Button('Find people', variant='secondary')
+                    find_subjects = gr.Button('Find subjects', variant='secondary')
                 subject_label = gr.Markdown(SCENE_LABEL)
-                subjects = gr.Gallery(label='Recommended people', columns=5, height='auto', object_fit='contain', allow_preview=False)
+                subjects = gr.Gallery(label='Recommended subjects', columns=5, height='auto', object_fit='contain', allow_preview=False)
                 with gr.Accordion('Show more', open=False, visible=False) as more_section:
-                    more_subjects = gr.Gallery(label='More people', columns=5, height='auto', object_fit='contain', allow_preview=False)
+                    more_subjects = gr.Gallery(label='More subjects', columns=5, height='auto', object_fit='contain', allow_preview=False)
 
                 ranking_preset = gr.Radio(
                     choices=PRESET_CHOICES,
                     value="balanced",
                     label="Ranking preference",
-                    info="Applies when a person is selected. Entire scene uses aesthetics and whole-frame sharpness.",
+                    info="Applies when a subject is selected. Entire scene uses aesthetics and whole-frame sharpness.",
                     elem_id="ranking-preset",
                 )
 
@@ -418,14 +419,14 @@ def build_app() -> gr.Blocks:
         upload_tab.select(reset_subjects, outputs=preview_outputs, queue=False)
         folder_tab.select(lambda: (*reset_subjects(), None), outputs=preview_outputs + [input_video], queue=False)
         # The scan reuses the per-session cache, so clicking again for the same video is instant.
-        find_people.click(
+        find_subjects.click(
             preview_subjects,
             inputs=[source_mode, uploaded_video, input_video, yolo_device, confidence, scan_cache],
             outputs=preview_outputs + [scan_cache],
         )
         subjects.select(select_recommended, inputs=[scan_state, selected_subject], outputs=[selected_subject, subject_label])
         more_subjects.select(select_more, inputs=[scan_state, selected_subject], outputs=[selected_subject, subject_label])
-        # Keeps the people list so the user can switch back to a person.
+        # Keeps the subject list so the user can switch back to a subject.
         entire_scene.click(lambda: (None, SCENE_LABEL), outputs=[selected_subject, subject_label], queue=False)
         analyze_button.click(
             analyze_video,
