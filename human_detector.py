@@ -72,6 +72,30 @@ def _freeze_lost_tracks() -> None:
 
 _freeze_lost_tracks()
 
+# GMC works on a frame shrunk to at most about this short side.
+GMC_SHORT_SIDE = 540
+
+
+def _scale_gmc_to_frame() -> None:
+    """Shrink large frames more before camera-motion compensation (GMC).
+    Ultralytics always halves the frame, so on 4K video GMC still finds corners and optical flow on a 1920x1080 image
+    """
+    from ultralytics.trackers.utils.gmc import GMC
+
+    original = GMC.apply
+    if getattr(original, "_vmf_scaled", False):
+        return
+
+    def apply(self, raw_frame, detections=None):
+        self.downscale = max(2, min(raw_frame.shape[:2]) // GMC_SHORT_SIDE)
+        return original(self, raw_frame, detections)
+
+    apply._vmf_scaled = True
+    GMC.apply = apply
+
+
+_scale_gmc_to_frame()
+
 
 @dataclass(frozen=True)
 class Detection:
