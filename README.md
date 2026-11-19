@@ -82,6 +82,14 @@ Upload a video or select one from `input/`. To rank the whole frame, keep
 a person, animal or vehicle, click **Find subjects**, pick an entry (for example
 "Dog 3"), then click **Analyze video**.
 
+Up to five entries are shown as **Recommended subjects**: those whose box covers at
+least 5% of the frame (75th percentile over the frames it is in) and that are on
+screen for at least 0.5 s, so that subjects of short clips such as Live Photos
+qualify (`RECOMMEND_MIN_SIZE` and `RECOMMEND_MIN_SECONDS` in `subject_preview.py`).
+Entries are ordered by size x seconds on screen, so the main subject comes first and
+a large subject that only flashes by does not push it out. Everything else is under
+**Show more**.
+
 For a selected subject, choose **Balanced**, **Clear subject**, **Subject fully
 shown**, or **Best-looking scene**. The gallery shows frames, timestamps, scores,
 and the output folder.
@@ -127,8 +135,9 @@ subject scan with this fix):
 | `mercedes.mp4` | 45/45 | 18: the 3 main cars (recommended), plus short or false ones (cars, truck, bus, dog, cat, giraffe) |
 | `top_gear.mp4` | 8/8 | the car, recommended |
 
-False detections are short and small, so they are never recommended and only appear
-under **Show more**.
+False detections are short, so they sort to the end and only appear under **Show
+more** (one 0.6 s "giraffe" in `mercedes.mp4` passes the recommendation rule but ranks
+far below the five shown).
 
 Without the fix, 7 person entries in `mercedes.mp4` and 1 in `top_gear.mp4` changed
 (people were joined to car boxes). Scan time did not change.
@@ -181,9 +190,30 @@ as before.
    (this undoes the extra step).
 2. While it is lost, its position and size do not change (all velocities are zero).
 3. GMC is not applied to lost tracks.
+4. For the first `MOVED_BOX_FRAMES` frames (15, 0.5 s) a lost track also keeps a
+   second copy of its box that does follow the camera (centre moved by GMC, size
+   unchanged). A detection may join the track through either box.
 
 In short: while a person is gone, the tracker assumes they are still where they
-were last seen.
+were last seen; for half a second it also accepts them where the camera motion
+would have put them.
+
+Step 4 is for people who are hidden for a moment while the camera keeps moving, such
+as a student behind a classmate in `class1080p.mp4`. With steps 1-3 only, the frozen
+box stayed behind as the camera moved, and that clip split into 29 entries (21 of
+them under 1 s). Ultralytics' own handling gave 21, and letting GMC move every lost
+box gave 17 but loses the second return in `person_in_out.mp4`.
+
+| Step 4 | `class1080p` entries | `person_in_out` | `crowded_people` wrong joins seen |
+|---|---|---|---|
+| off | 29 (21 under 1 s) | 1 ID | - |
+| no time limit | 16 (6 under 1 s) | 1 ID | 3 clear ones (different people) |
+| **15 frames** | **17 (7 under 1 s)** | **1 ID** | 1 of 0.6 s (from an ID that was already mixed), 1 unclear |
+
+`4kperson_in_out.mp4` and `kongfu.mp4` kept their IDs; all joins checked by eye in
+`class1080p.mp4` and `kongfu.mp4` were the same person. Without a time limit the
+moved box also caught other people in `crowded_people.mp4` (a busy, fast handheld
+clip), so it is used only for brief hiding, not for leaving the frame.
 
 ### Result on `person_in_out.mp4`
 
@@ -208,7 +238,7 @@ more likely that two people who cross get each other's IDs.
 - It does not help at hard cuts in edited videos; see
   [Future work](#future-work-identity-across-hard-cuts-and-re-entries).
 - It relies on Ultralytics internals (`STrack.multi_predict`,
-  `BOTrack.multi_predict`, `byte_tracker.multi_gmc`). Recheck it when
+  `BOTrack.multi_predict`, `byte_tracker.multi_gmc`, `matching.iou_distance`). Recheck it when
   `ultralytics==8.4.158` in `requirements.txt` is upgraded.
 
 ## Tests and checks

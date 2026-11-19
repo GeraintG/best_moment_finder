@@ -7,6 +7,11 @@ import numpy as np
 
 from subject_detector import SubjectDetector, PROJECT_DIR
 
+# An entry is recommended when it is big enough and on screen long enough. 0.5 s (not
+# 1 s) so that subjects of Live Photos, which last about 3 s, are recommended too.
+RECOMMEND_MIN_SIZE = 0.05  # 75th-percentile box area / frame area
+RECOMMEND_MIN_SECONDS = 0.5
+
 
 def scan_subjects(source, model, device, confidence):
     capture = cv2.VideoCapture(str(source))
@@ -59,7 +64,9 @@ def scan_subjects(source, model, device, confidence):
         track['size'] = float(np.percentile(track.pop('areas'), 75))
         track['confidence'] = float(np.median(track.pop('scores')))
         track['seconds'] = len(track['frames']) / fps
-        track['recommended'] = track['size'] >= 0.05 and track['seconds'] >= 1.0
+        track['recommended'] = track['size'] >= RECOMMEND_MIN_SIZE and track['seconds'] >= RECOMMEND_MIN_SECONDS
         track.pop('preview_quality')
-    ordered = sorted(tracks.values(), key=lambda t: (-t['recommended'], -t['size'], -t['seconds'], -t['confidence']))
+    # Bigger and longer on screen first: size x seconds, so a large subject that only
+    # flashes by does not push out the main subject.
+    ordered = sorted(tracks.values(), key=lambda t: (-t['recommended'], -t['size'] * t['seconds'], -t['confidence']))
     return {'source': str(source), 'tracks': ordered}

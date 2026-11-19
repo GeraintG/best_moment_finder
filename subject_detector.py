@@ -1,4 +1,32 @@
-"""Subject detection (people, animals, vehicles) for images and videos using Ultralytics YOLO."""
+"""Subject detection and tracking for Video Moment Finder.
+
+Algorithm
+---------
+1. Detect   YOLO26 finds the subject classes in each frame (SUBJECT_CLASS_NAMES:
+            people, 10 animals, 8 vehicles).
+2. Track    BoT-SORT (botsort_reid.yaml) gives each subject an ID across frames:
+              a. predict every track's next box (Kalman filter);
+              b. shift the boxes by the estimated camera motion (GMC);
+              c. match tracks to new boxes by overlap (IoU), ReID only when boxes
+                 already overlap;
+              d. an unmatched track is "lost" and can be matched again for
+                 track_buffer frames (90, ~3 s); an unmatched box starts a new ID.
+3. Fixes    Patches to Ultralytics 8.4.158, applied when this module is imported:
+              A. Re-entry (_freeze_lost_tracks): a lost track keeps the last box it
+                 was seen in, without motion or GMC (camera turns away and back).
+                 For MOVED_BOX_FRAMES it also keeps a copy moved by GMC (someone
+                 briefly hidden while the camera moves); either box can match.
+              B. Fast GMC (_scale_gmc_to_frame): GMC works on a frame whose short
+                 side is at most GMC_SHORT_SIDE (4K is shrunk 4x instead of 2x).
+              C. Same class (_match_same_class_only): a track never continues as a
+                 box of another class (a person in front of a car).
+4. Use      subject_preview.py scans a video and lists the IDs; moment_finder.py
+            ranks the frames of the chosen IDs. Run this file directly to draw
+            labelled boxes on an image or video.
+
+Why each fix is needed, with measurements: README.md, sections "Subjects" and
+"Re-entry compensation".
+"""
 
 from __future__ import annotations
 
@@ -19,35 +47,21 @@ OUTPUT_DIR = PROJECT_DIR / "output"
 IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 VIDEO_EXTENSIONS = {".avi", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 
-# Subjects the app can follow: people, animals and vehicles, the usual main subjects of
-# casual phone videos. Other COCO classes (cups, chairs, phones...) are left out so they
-# do not crowd the subject list.
 SUBJECT_CLASS_NAMES = (
     "person",
     "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
     "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
 )
+MOVED_BOX_FRAMES = 15  # fix A: how long a lost track keeps its camera-moved box (0.5 s)
+GMC_SHORT_SIDE = 540  # fix B
 
 
 def _freeze_lost_tracks() -> None:
-    """Keep a lost track at the box where it was last seen until the person returns.
-
-    Phone videos often turn away from a person for a few seconds and then back.
-    Ultralytics (8.4.158) handles that badly, so the returning person gets a new ID:
-
-    - it keeps moving a lost track with its last velocity, which is large while the
-      person slides out of frame, so after ~70 frames the box is far off-screen;
-    - it predicts one more step past the last detection, so a person leaving through
-      the frame edge leaves behind a collapsed box (121 px tall became 23 px);
-    - camera-motion compensation (GMC) keeps shifting the lost box, and its errors add
-      up over a long pan (the box drifted ~100 px even though the camera came back).
-
-    So a lost track goes back to its last matched box, stops moving, and is left out
-    of GMC. Tracked tracks are unchanged. This costs no extra computation.
-    """
+    """Fix A: keep a lost track where it was last seen (plus a short-lived camera-moved copy)."""
     from ultralytics.trackers import byte_tracker
     from ultralytics.trackers.basetrack import TrackState
     from ultralytics.trackers.bot_sort import BOTrack
+    from ultralytics.trackers.utils import matching
 
     if getattr(byte_tracker.multi_gmc, "_vmf_frozen", False):
         return
@@ -60,13 +74,16 @@ def _freeze_lost_tracks() -> None:
                 if track.mean is None:
                     continue
                 if track.state == TrackState.Tracked:
-                    track._vmf_seen = track.mean[:4].copy()  # box after the last matched detection
+                    track._vmf_seen = track.mean[:4].copy()
+                    track.__dict__.pop("_vmf_moved", None)
                     continue
                 track.mean = track.mean.copy()
                 seen = track.__dict__.pop("_vmf_seen", None)
-                if seen is not None:  # first frame lost: undo the step predicted past the last detection
+                if seen is not None:  # first lost frame
                     track.mean[:4] = seen
-                track.mean[4:] = 0  # no motion while lost (state is x, y, w|a, h, then velocities)
+                    track._vmf_moved = seen[:2].copy()
+                    track._vmf_lost_frames = 0
+                track.mean[4:] = 0  # no velocity
             _original(stracks)
 
         track_class.multi_predict = staticmethod(multi_predict)
@@ -75,20 +92,38 @@ def _freeze_lost_tracks() -> None:
 
     def multi_gmc(stracks, H):
         original_gmc([track for track in stracks if track.state != TrackState.Lost], H)
+        for track in stracks:
+            if track.state == TrackState.Lost and getattr(track, "_vmf_moved", None) is not None:
+                track._vmf_lost_frames += 1
+                if track._vmf_lost_frames > MOVED_BOX_FRAMES:
+                    track._vmf_moved = None
+                else:
+                    track._vmf_moved = H[:2, :2] @ track._vmf_moved + H[:2, 2]
 
     multi_gmc._vmf_frozen = True
     byte_tracker.multi_gmc = multi_gmc
 
-_freeze_lost_tracks()
+    original_iou = matching.iou_distance
 
-# GMC works on a frame shrunk to at most about this short side.
-GMC_SHORT_SIDE = 540
+    def iou_distance(atracks, btracks):
+        cost = original_iou(atracks, btracks)
+        rows = [i for i, track in enumerate(atracks) if getattr(track, "_vmf_moved", None) is not None]
+        if rows and len(btracks):
+            moved = []
+            for i in rows:
+                x1, y1, x2, y2 = atracks[i].xyxy
+                cx, cy = atracks[i]._vmf_moved
+                half_w, half_h = (x2 - x1) / 2, (y2 - y1) / 2
+                moved.append(np.array([cx - half_w, cy - half_h, cx + half_w, cy + half_h]))
+            boxes = [np.asarray(track.xyxy) for track in btracks]
+            cost[rows] = np.minimum(cost[rows], original_iou(moved, boxes))
+        return cost
+
+    matching.iou_distance = iou_distance
 
 
 def _scale_gmc_to_frame() -> None:
-    """Shrink large frames more before camera-motion compensation (GMC).
-    Ultralytics always halves the frame, so on 4K video GMC still finds corners and optical flow on a 1920x1080 image
-    """
+    """Fix B: shrink large frames more before GMC."""
     from ultralytics.trackers.utils.gmc import GMC
 
     original = GMC.apply
@@ -103,17 +138,8 @@ def _scale_gmc_to_frame() -> None:
     GMC.apply = apply
 
 
-_scale_gmc_to_frame()
-
-
 def _match_same_class_only() -> None:
-    """Never link a track to a detection of another class.
-
-    Ultralytics matches tracks to boxes by overlap only and then takes the new box's
-    class, so with several classes a person standing in front of a car could continue
-    as the car (seen on top_gear.mp4 and mercedes.mp4). Pairs of different classes get
-    the "no overlap" cost instead. With one class (people only) nothing changes.
-    """
+    """Fix C: never match a track to a box of another class."""
     from ultralytics.trackers.utils import matching
 
     original = matching.iou_distance
@@ -132,6 +158,8 @@ def _match_same_class_only() -> None:
     matching.iou_distance = iou_distance
 
 
+_freeze_lost_tracks()
+_scale_gmc_to_frame()
 _match_same_class_only()
 
 

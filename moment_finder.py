@@ -1,4 +1,31 @@
-"""Track one subject (person, animal or vehicle) and rank video frames with target-aware quality metrics."""
+"""Rank the best moments of a video, for the whole scene or for chosen subjects.
+
+Algorithm
+---------
+0. Start      The FFmpeg thumbnail baseline runs in the background (baseline_exports.py).
+1. Read       Decode the video frame by frame.
+2. Target     Subject mode: take the chosen IDs' boxes from the app's scan (or track
+              with subject_detector.py on the command line; default ID = largest
+              subject at its first detection). Several chosen IDs count as one
+              subject; if two share a frame, the larger box is used.
+              Scene mode: the whole frame is the target.
+3. Sample     Every sample_seconds, a frame where the target is visible becomes a
+              candidate (saved as a JPEG preview in candidates/).
+4. Measure    For each candidate, from the decoded frame:
+              - aesthetic: Aesthetic Predictor V2.5 (SigLIP), TF32 on NVIDIA GPUs;
+              - sharpness: Tenengrad inside the target box (whole frame in scene mode).
+              Then, in target_metrics.py:
+              - visibility: target size, distance from the frame edges, and whether
+                the target is tracked in the nearby frames (0.5 s window);
+              - composition: closeness to a rule-of-thirds point.
+5. Score      Aesthetic and sharpness are normalised over the candidates (5th-95th
+              percentile). Final score = weighted sum, weights from the ranking
+              preset (PRESET_WEIGHTS); scene mode uses 0.7 aesthetic + 0.3 sharpness.
+6. Select     Highest scores first, at least min_gap seconds apart, top_k frames.
+7. Save       Re-decode the picks at full quality: best/ (PNG), best_target/ (with
+              the target box), index.html, scores.csv, best_frames.csv, summary.json,
+              and the baselines (aesthetic-only top frame, FFmpeg thumbnail).
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,9 +44,7 @@ from baseline_exports import save_baselines, start_ffmpeg_thumbnail
 from subject_detector import SubjectDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from target_metrics import PRESET_WEIGHTS, score_candidates, tenengrad_sharpness
 
-# Scores are computed from the decoded frame in memory, so candidate images are only for
-# viewing and are stored as high-quality JPEG to save disk space. Final picks stay PNG.
-CANDIDATE_JPEG_QUALITY = 95
+CANDIDATE_JPEG_QUALITY = 95  # candidates are previews only; scores use the decoded frame
 
 
 def select_best(candidates, top_k, min_gap):
@@ -80,11 +105,7 @@ class AestheticScorer:
 
     @classmethod
     def shared(cls, device):
-        """Reuse the loaded model across runs (e.g. repeated Analyze clicks in the app).
-
-        Only one copy is kept: switching device frees the previous one. Scoring stays one
-        image at a time because batching changes scores slightly (~1e-6).
-        """
+        """Reuse the loaded model across runs; one copy, replaced when the device changes."""
         if device not in cls._shared:
             cls._shared.clear()
             cls._shared[device] = cls(device)
@@ -100,9 +121,7 @@ class AestheticScorer:
 
     def _score_image(self, image, label):
         pixels = self.processor(images=image, return_tensors='pt').pixel_values
-        # TF32 matrix math on NVIDIA GPUs (RTX 30 series and newer): ~1.5x faster, scores
-        # change by ~0.002. The flag is global, so it is restored to keep YOLO unchanged.
-        tf32 = torch.backends.cuda.matmul.allow_tf32
+        tf32 = torch.backends.cuda.matmul.allow_tf32  # TF32 for this model only, not YOLO
         torch.backends.cuda.matmul.allow_tf32 = True
         try:
             with torch.inference_mode():
@@ -121,10 +140,7 @@ def write_image(path, frame, jpeg=False):
 
 
 def read_frames(source, frame_indices):
-    """Decode the requested frames again in one sequential pass.
-
-    Sequential grab() numbers frames exactly like the tracking pass (seeking may not).
-    """
+    """Decode the requested frames again; sequential, so frame numbers match the first pass."""
     wanted = set(frame_indices)
     frames = {}
     if not wanted:
@@ -185,7 +201,7 @@ def run(args):
         if target_ids is not None and not isinstance(target_ids, (list, tuple, set)):
             target_ids = [target_ids]
         target_ids = set(target_ids) if target_ids is not None else None
-        scorer = None  # Loaded on the first candidate, as before (no candidates -> no model load).
+        scorer = None  # loaded on the first candidate
         candidates = []
         target_presence = []
         frame_index = 0
