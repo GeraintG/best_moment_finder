@@ -27,6 +27,8 @@ PRESET_CHOICES = [
 PRESET_LABELS = {value: label for label, value in PRESET_CHOICES}
 SCAN_CACHE_SIZE = 2  # Enough for one upload plus one input-folder video per session.
 SCENE_LABEL = 'Entire scene selected'
+# Matches the tracker thresholds in botsort_reid.yaml; the CLI keeps --confidence for experiments.
+DETECTION_CONFIDENCE = 0.25
 # Uploaded temp file -> its copy in input/, so each upload is copied only once.
 _UPLOAD_COPIES: dict[str, Path] = {}
 SCORE_HEADERS = [
@@ -161,7 +163,7 @@ def _source_key(source_mode, uploaded_video, input_video):
     return ('folder', str(input_video)) if input_video else None
 
 
-def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, confidence, cache):
+def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, cache):
     """Scan the chosen video for subjects (runs when the user clicks Find subjects)."""
     cache = dict(cache or {})
     empty = (None, None, [], [], SCENE_LABEL, gr.update(visible=False), cache)
@@ -170,12 +172,12 @@ def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, conf
         gr.Warning('Choose a video first.')
         return empty
     # Same video and same scan settings -> reuse the scan instead of copying and rescanning.
-    cache_key = (*key, str(yolo_device), float(confidence))
+    cache_key = (*key, str(yolo_device))
     scan = cache.get(cache_key)
     if scan is None:
         try:
             source = _resolve_source(source_mode, uploaded_video, input_video)
-            scan = scan_subjects(source, str(PROJECT_DIR / 'yolo26s.pt'), yolo_device, float(confidence))
+            scan = scan_subjects(source, str(PROJECT_DIR / 'yolo26s.pt'), yolo_device, DETECTION_CONFIDENCE)
         except Exception as error:
             # Clear the scan so Analyze can never fall back to the previous video.
             gr.Warning(f'Subject preview failed: {error}')
@@ -227,7 +229,6 @@ def analyze_video(
     input_video,
     yolo_device,
     aesthetic_device,
-    confidence,
     sample_seconds,
     top_k,
     min_gap,
@@ -240,13 +241,10 @@ def analyze_video(
     try:
         if (yolo_device == "0" or aesthetic_device == "cuda") and not torch.cuda.is_available():
             raise ValueError("CUDA was selected, but PyTorch cannot access an NVIDIA GPU.")
-        confidence = float(confidence)
         sample_seconds = float(sample_seconds)
         min_gap = float(min_gap)
         top_k = int(top_k)
         max_seconds = _optional_positive(max_seconds, "Max seconds")
-        if not 0 <= confidence <= 1:
-            raise ValueError("Confidence must be between 0 and 1.")
         if not math.isfinite(sample_seconds) or sample_seconds <= 0:
             raise ValueError("Sample interval must be positive.")
         if not math.isfinite(min_gap) or min_gap < 0:
@@ -275,7 +273,6 @@ def analyze_video(
             model="yolo26s.pt",
             device=yolo_device,
             aesthetic_device=aesthetic_device,
-            confidence=confidence,
             target_id=None if scene else sorted(selected_subject),
             scene=scene,
             scan=scan,
@@ -374,7 +371,6 @@ def build_app() -> gr.Blocks:
                         value=default_aesthetic_device,
                         label="Aesthetic device",
                     )
-                confidence = gr.Slider(0.05, 1.0, value=0.25, step=0.05, label="Detection confidence")
                 with gr.Row():
                     sample_seconds = gr.Number(value=0.333, minimum=0.05, label="Sample interval (seconds)")
                     top_k = gr.Number(value=5, minimum=1, precision=0, label="Top K")
@@ -421,7 +417,7 @@ def build_app() -> gr.Blocks:
         # The scan reuses the per-session cache, so clicking again for the same video is instant.
         find_subjects.click(
             preview_subjects,
-            inputs=[source_mode, uploaded_video, input_video, yolo_device, confidence, scan_cache],
+            inputs=[source_mode, uploaded_video, input_video, yolo_device, scan_cache],
             outputs=preview_outputs + [scan_cache],
         )
         subjects.select(select_recommended, inputs=[scan_state, selected_subject], outputs=[selected_subject, subject_label])
@@ -436,7 +432,6 @@ def build_app() -> gr.Blocks:
                 input_video,
                 yolo_device,
                 aesthetic_device,
-                confidence,
                 sample_seconds,
                 top_k,
                 min_gap,
