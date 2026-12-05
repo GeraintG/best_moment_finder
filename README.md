@@ -127,6 +127,11 @@ the second on a phone that is on the same network.
   polls for progress, so a phone that locks mid-analysis can reopen the page. Jobs
   live in memory: restarting the server forgets them (result folders stay in
   `output/`). Thumbnails and subject crops for the page go to `output/_web/`.
+- **Cleanup.** Once a new video is uploaded or picked, the page asks the server to
+  delete the previous video's analysis folders and its `output/_web/<id>/` files
+  (after any job still running on it finishes; its queued jobs are cancelled). Only
+  folders the web page created are removed; uploads in `input/` and results from the
+  command line or Gradio stay.
 - **iPhone Live Photos.** Safari uploads only the still image of a Live Photo. In
   Photos, open it, tap Share, choose **Save as Video**, and upload that video.
 - **Saving results on iPhone.** Download image saves to the Files app; to put a frame

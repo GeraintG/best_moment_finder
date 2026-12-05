@@ -48,14 +48,18 @@
     playing: false,
     error: '',
     inputs: null,          // files in input/ for the Testing panel
+    replaceVideoId: null,  // kept when Choose another video opens an empty upload page
+    pendingCleanup: [],   // retired only after another video was successfully registered
   };
   const jobInfo = {};      // job id -> {video, focus, preset} for the progress header
+  let cleanupBusy = false;
 
   function save() {
     try {
       sessionStorage.setItem('mf-state', JSON.stringify({
         video: state.video, mode: state.mode, selected: state.selected, preset: state.preset,
         advanced: state.advanced, jobInfo: jobInfo,
+        replaceVideoId: state.replaceVideoId, pendingCleanup: state.pendingCleanup,
       }));
     } catch (e) { /* private mode or storage off: the page still works */ }
   }
@@ -71,6 +75,8 @@
       Object.assign(state.advanced, saved.advanced || {});
       Object.assign(jobInfo, saved.jobInfo || {});
       state.subjects = state.video ? state.video.subjects || null : null;
+      state.replaceVideoId = saved.replaceVideoId || null;
+      state.pendingCleanup = Array.isArray(saved.pendingCleanup) ? saved.pendingCleanup : [];
     } catch (e) { /* ignore a broken saved copy */ }
   }
 
@@ -289,6 +295,11 @@
   // ------------------------------------------------------------ settings actions
 
   function setVideo(video) {
+    const previousId = state.video ? state.video.id : state.replaceVideoId;
+    if (previousId && previousId !== video.id && !state.pendingCleanup.includes(previousId)) {
+      state.pendingCleanup.push(previousId);
+    }
+    state.replaceVideoId = null;
     state.video = video;
     state.subjects = video.subjects || null;
     state.selected = [];
@@ -298,7 +309,43 @@
     state.error = '';
     save();
     rerender();
+    flushCleanup();
     if (state.mode === 'subjects' && !state.subjects) startScan();
+  }
+
+  async function flushCleanup() {
+    if (cleanupBusy || !state.video || !state.pendingCleanup.length) return;
+    cleanupBusy = true;
+    try {
+      while (state.pendingCleanup.length) {
+        const videoId = state.pendingCleanup[0];
+        if (state.video && videoId === state.video.id) {
+          state.pendingCleanup.shift(); save(); continue;
+        }
+        try {
+          let job = await api('/api/videos/' + videoId + '/cleanup', {});
+          while (job.status === 'queued' || job.status === 'running') {
+            await sleep(1000);
+            job = await api('/api/jobs/' + job.id);
+          }
+          if (job.status !== 'done') throw new Error(job.error || 'Could not remove previous results.');
+        } catch (error) {
+          // A repeated request after successful cleanup is harmless.
+          if (error.status !== 404) throw error;
+        }
+        state.pendingCleanup.shift();
+        for (const id of Object.keys(jobInfo)) {
+          if (jobInfo[id].video_id === videoId) delete jobInfo[id];
+        }
+        save();
+      }
+    } catch (error) {
+      state.error = 'The new video is ready, but previous results could not be removed: ' + error.message;
+      renderAnalyze();
+      // Keep the pending ID saved, so a later replacement or page reload can retry.
+    } finally {
+      cleanupBusy = false;
+    }
   }
 
   function upload(file) {
@@ -355,7 +402,7 @@
       let subjects = reply.subjects;
       while (!subjects) {
         if (state.video !== video) return;             // a new video replaced this one
-        if (job.status === 'error') throw new Error(job.error);
+        if (job.status === 'error' || job.status === 'cancelled') throw new Error(job.error);
         if (job.status === 'done') { subjects = job.result.subjects; break; }
         state.scan = { status: job.status, done: job.done, total: job.total };
         if (location.hash.replace(/^#/, '') === '/' || location.hash === '') renderFocus();
@@ -395,6 +442,7 @@
         min_gap: state.advanced.min_gap, max_seconds: state.advanced.max_seconds,
       });
       jobInfo[job.id] = {
+        video_id: state.video.id,
         video: state.video.name, focus: focusLabel(),
         preset: state.mode === 'scene' ? null : PRESETS.find((p) => p[0] === state.preset)[1],
         subjects: state.mode === 'subjects',
@@ -451,7 +499,7 @@
         continue;
       }
       if (job.status === 'done') { location.replace('#/results/' + jobId); return; }
-      if (job.status === 'error') return renderJob(info, job, 'Analysis failed: ' + job.error);
+      if (job.status === 'error' || job.status === 'cancelled') return renderJob(info, job, 'Analysis stopped: ' + job.error);
       renderJob(info, job);
       await sleep(1000);
     }
@@ -576,6 +624,7 @@
     } else if (action === 'refresh-inputs') {
       loadInputs();
     } else if (action === 'new-video') {
+      state.replaceVideoId = state.video ? state.video.id : state.replaceVideoId;
       state.video = null; state.subjects = null; state.selected = []; state.scan = null; state.error = '';
       save();
       location.hash = '#/';
@@ -612,6 +661,7 @@
     }
     window.addEventListener('hashchange', route);
     route();
+    flushCleanup();
   }
 
   start();

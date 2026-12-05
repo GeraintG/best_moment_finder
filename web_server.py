@@ -21,6 +21,7 @@ import json
 import mimetypes
 import queue
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -54,7 +55,7 @@ PRESETS = {
 }
 CHUNK = 1024 * 1024
 
-LOCK = threading.Lock()
+LOCK = threading.RLock()
 VIDEOS: dict[str, dict] = {}  # video id -> record (paths, scan, subjects)
 JOBS: dict[str, dict] = {}  # job id -> status, progress, result
 WORK: queue.Queue = queue.Queue()  # one GPU, so one job at a time
@@ -140,7 +141,7 @@ def register_video(path: Path, display_name: str) -> dict:
     stamp = path.stat().st_mtime_ns
     with LOCK:
         for record in VIDEOS.values():  # picking the same input/ file again keeps its scan
-            if record["source"] == str(path) and record["stamp"] == stamp:
+            if record["source"] == str(path) and record["stamp"] == stamp and not record.get("retired"):
                 return record
     video = prepare_source(path)
     capture = cv2.VideoCapture(str(video))
@@ -161,6 +162,7 @@ def register_video(path: Path, display_name: str) -> dict:
         "video": str(video), "thumb": str(thumb),
         "duration": round(frames / fps, 2) if fps > 0 and frames > 0 else None,
         "scan": None, "subjects": None, "scan_job": None,
+        "outputs": [], "retired": False, "cleanup_job": None,
     }
     with LOCK:
         VIDEOS[video_id] = record
@@ -169,12 +171,56 @@ def register_video(path: Path, display_name: str) -> dict:
 
 # ---------------------------------------------------------------- jobs
 
+def remove_output_directory(path: Path, parent: Path) -> None:
+    """Remove one exact owned directory, never an output root or a linked directory."""
+    path, parent = Path(path), Path(parent).resolve()
+    target = path.resolve()
+    if (target.parent != parent or target == OUTPUT_DIR.resolve() or target == CACHE_DIR.resolve()
+            or path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())):
+        raise ValueError("Refusing to remove a directory outside this video's outputs.")
+    if target.exists():
+        shutil.rmtree(target)
+
+
+def cleanup_work(record: dict):
+    def work(job: dict) -> dict:
+        # A single worker runs this after any already-running scan/analysis has exited.
+        # Only paths registered for this record are used; never match names with a glob.
+        update(job, stage="Removing previous results")
+        for path in record.get("outputs", []):
+            remove_output_directory(Path(path), OUTPUT_DIR)
+        remove_output_directory(CACHE_DIR / record["id"], CACHE_DIR)
+        with LOCK:
+            for job_id, previous in list(JOBS.items()):
+                if previous["video_id"] == record["id"] and previous["kind"] != "cleanup":
+                    del JOBS[job_id]
+            VIDEOS.pop(record["id"], None)
+            record["scan"] = record["subjects"] = None
+            record["outputs"] = []
+        return {"video_id": record["id"], "cleaned": True}
+    return work
+
+
+def request_cleanup(record: dict) -> dict:
+    with LOCK:
+        previous = JOBS.get(record.get("cleanup_job"))
+        if previous is not None and previous["status"] in ("queued", "running", "done"):
+            return previous
+        record["retired"] = True
+        job = new_job("cleanup", record["id"], cleanup_work(record))
+        record["cleanup_job"] = job["id"]
+        return job
+
+
 def new_job(kind: str, video_id: str, work) -> dict:
     job = {"id": uuid.uuid4().hex[:12], "kind": kind, "video_id": video_id, "status": "queued",
            "stage": "Waiting for the previous job", "done": 0, "total": 0, "result": None, "error": None}
     with LOCK:
+        record = VIDEOS.get(video_id)
+        if kind != "cleanup" and (record is None or record.get("retired")):
+            raise ValueError("This video was replaced. Choose a video again.")
         JOBS[job["id"]] = job
-    WORK.put((job, work))
+        WORK.put((job, work))
     return job
 
 
@@ -191,8 +237,13 @@ def public_job(job: dict) -> dict:
 def worker() -> None:
     while True:
         job, work = WORK.get()
-        update(job, status="running", stage="Starting")
         try:
+            with LOCK:
+                record = VIDEOS.get(job["video_id"])
+                if job["kind"] != "cleanup" and (record is None or record.get("retired")):
+                    update(job, status="cancelled", stage="Cancelled", error="This video was replaced.")
+                    continue
+                update(job, status="running", stage="Starting")
             result = work(job)
             update(job, status="done", stage="Done", result=result)
         except Exception as error:  # report to the page instead of killing the worker
@@ -273,8 +324,14 @@ def analyze_work(record: dict, params: dict):
         from moment_finder import run
         yolo_device, aesthetic_device = devices()
         scene = params["mode"] == "scene"
+        # Register the exact folder before run(), so failed partial analyses are cleaned too.
+        output = (OUTPUT_DIR / f"{Path(record['video']).stem}_moments_{job['id']}").resolve()
+        if output.parent != OUTPUT_DIR.resolve() or output == CACHE_DIR.resolve():
+            raise ValueError("Invalid analysis output directory.")
+        with LOCK:
+            record.setdefault("outputs", []).append(str(output))
         args = argparse.Namespace(
-            input=record["video"], output=None, model="yolo26s.pt",
+            input=record["video"], output=str(output), model="yolo26s.pt",
             device=yolo_device, aesthetic_device=aesthetic_device,
             target_id=None if scene else sorted(params["subjects"]),
             scene=scene, scan=None if scene else record["scan"],
@@ -499,11 +556,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not name or target.parent != INPUT_DIR.resolve() or not target.is_file():
                     return self.fail("That file is not in input/.")
                 return self.send_json(public_video(register_video(target, target.name)))
-            match = re.fullmatch(r"/api/videos/([0-9a-f]{12})/(scan|analyze)", path)
+            match = re.fullmatch(r"/api/videos/([0-9a-f]{12})/(scan|analyze|cleanup)", path)
             if match:
                 record = self.video_record(match[1])
                 if record is None:
                     return
+                if match[2] == "cleanup":
+                    return self.send_json(public_job(request_cleanup(record)))
+                if record.get("retired"):
+                    return self.fail("This video was replaced. Choose a video again.", 409)
                 if match[2] == "scan":
                     return self.start_scan(record)
                 params = parse_analysis(self.read_json(), record)
