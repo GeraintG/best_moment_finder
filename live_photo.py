@@ -29,6 +29,7 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent
 MOTION_CACHE_DIR = PROJECT_DIR / "input" / ".motion"
 
+VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 MOTION_PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
 LIVE_PHOTO_STILL_EXTENSIONS = {".heic", ".heif"}  # iPhone still, or a Samsung motion photo
 PHOTO_EXTENSIONS = MOTION_PHOTO_EXTENSIONS | LIVE_PHOTO_STILL_EXTENSIONS

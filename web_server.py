@@ -36,17 +36,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import cv2
 
 from live_photo import (LIVE_PHOTO_STILL_EXTENSIONS, MOTION_PHOTO_EXTENSIONS, PHOTO_EXTENSIONS,
-                        describe, is_motion_photo, prepare_source)
-from subject_detector import INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
+                        VIDEO_EXTENSIONS, describe, is_motion_photo, prepare_source)
+from subject_detector import DETECTION_CONFIDENCE, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 
 WEB_DIR = PROJECT_DIR / "web"
 CACHE_DIR = OUTPUT_DIR / "_web"  # video thumbnails and subject crops shown on the page
 REJECTED_DIR = INPUT_DIR / "_rejected"  # uploads that held no usable video, kept for checking
-VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 UPLOAD_EXTENSIONS = VIDEO_EXTENSIONS | MOTION_PHOTO_EXTENSIONS | LIVE_PHOTO_STILL_EXTENSIONS
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
-# Matches the tracker thresholds in botsort_reid.yaml (same value as app.py).
-DETECTION_CONFIDENCE = 0.25
 PRESETS = {
     "balanced": "Balanced",
     "clear-subject": "Clear subject",

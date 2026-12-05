@@ -4,13 +4,13 @@ Algorithm
 ---------
 0. Start      The FFmpeg thumbnail baseline runs in the background (baseline_exports.py).
 1. Read       Decode the video frame by frame.
-2. Target     Subject mode: take the chosen IDs' boxes from the app's scan (or track
-              with subject_detector.py on the command line; default ID = largest
-              subject at its first detection). Several chosen IDs count as one
+2. Target     Subject mode: take the chosen IDs' boxes from the scan (the apps scan
+              before; on the command line scan_subjects() runs first; default ID =
+              largest subject at its first detection). Several chosen IDs count as one
               subject; if two share a frame, the larger box is used.
               Scene mode: the whole frame is the target.
 3. Sample     Every sample_seconds, a frame where the target is visible becomes a
-              candidate (saved as a JPEG preview in candidates/).
+              candidate.
 4. Measure    For each candidate, from the decoded frame:
               - aesthetic: Aesthetic Predictor V2.5 (SigLIP), TF32 on NVIDIA GPUs;
               - sharpness: Tenengrad inside the target box (whole frame in scene mode).
@@ -22,15 +22,16 @@ Algorithm
               percentile). Final score = weighted sum, weights from the ranking
               preset (PRESET_WEIGHTS); scene mode uses 0.7 aesthetic + 0.3 sharpness.
 6. Select     Highest scores first, at least min_gap seconds apart, top_k frames.
-7. Save       Re-decode the picks at full quality: best/ (PNG), best_target/ (with
-              the target box), index.html, scores.csv, best_frames.csv, summary.json,
-              and the baselines (aesthetic-only top frame, FFmpeg thumbnail).
+7. Save       Re-decode the picks at full quality: best/ (PNG), best_frames.csv,
+              summary.json, and the baselines (aesthetic-only top frame, FFmpeg
+              thumbnail). The debugging exports (candidates/ previews, tracks.csv,
+              scores.csv, best_target/, index.html) are commented out in run().
 """
 from __future__ import annotations
 
 import argparse
 import csv
-import html
+# import html  # only for the index.html gallery (commented out below)
 import json
 import math
 from datetime import datetime
@@ -40,9 +41,10 @@ import cv2
 import torch
 from PIL import Image
 
-from baseline_exports import save_baselines, start_ffmpeg_thumbnail
+from baseline_exports import aesthetic_top, save_baselines, start_ffmpeg_thumbnail
 from live_photo import prepare_source
-from subject_detector import SubjectDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
+from subject_detector import DETECTION_CONFIDENCE, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
+from subject_preview import scan_subjects
 from target_metrics import PRESET_WEIGHTS, score_candidates, tenengrad_sharpness
 
 CANDIDATE_JPEG_QUALITY = 95  # candidates are previews only; scores use the decoded frame
@@ -189,16 +191,20 @@ def run(args):
     scan = getattr(args, 'scan', None)
     try:
         output.mkdir(parents=True, exist_ok=False)
-        (output / 'candidates').mkdir()
+        # (output / 'candidates').mkdir()
         (output / 'best').mkdir()
-        if not scene:
-            (output / 'best_target').mkdir()
+        # if not scene:
+            # (output / 'best_target').mkdir()
         print(f'Results folder: {output.resolve()}', flush=True)
         thumbnail = start_ffmpeg_thumbnail(source, output, source_frame_count)
         model_path = Path(args.model)
         if not model_path.is_absolute() and (PROJECT_DIR / model_path).is_file():
             model_path = PROJECT_DIR / model_path
-        detector = None if scene or scan is not None else SubjectDetector(model=str(model_path), confidence=args.confidence, device=args.device)
+        if not scene and scan is None:
+            # Command line: scan the video first, with the same code the apps use.
+            print('Finding subjects...', flush=True)
+            scan = scan_subjects(source, str(model_path), args.device,
+                                 getattr(args, 'confidence', DETECTION_CONFIDENCE))
         # One ID, or several IDs chosen together in the app (one subject split into several entries).
         target_ids = args.target_id
         if target_ids is not None and not isinstance(target_ids, (list, tuple, set)):
@@ -210,73 +216,58 @@ def run(args):
         frame_index = 0
         target_frames = 0
         next_sample_time = 0.0
-        with (output / 'tracks.csv').open('w', newline='', encoding='utf-8') as handle:
-            fields = ['frame_index', 'timestamp_seconds', 'track_id', 'x1', 'y1', 'x2', 'y2', 'confidence', 'is_target']
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            print('Sampling video frames...' if scene else 'Reading subject tracks...', flush=True)
-            while True:
-                timestamp = frame_index / fps
-                if args.max_seconds is not None and timestamp >= args.max_seconds:
-                    break
-                success, frame = capture.read()
-                if not success:
-                    break
-                subjects = []
-                if scan is not None and not scene:
-                    subjects = [track['frames'][frame_index] for track in scan['tracks'] if frame_index in track['frames']]
-                elif not scene:
-                    result = detector.model.track(
-                        source=frame, persist=True, tracker=str(PROJECT_DIR / 'botsort_reid.yaml'),
-                        classes=detector.subject_class_ids, conf=args.confidence,
-                        device=args.device, verbose=False,
-                    )[0]
-                    if result.boxes is not None and result.boxes.id is not None:
-                        for box, track_id, confidence in zip(
-                            result.boxes.xyxy.cpu().tolist(), result.boxes.id.int().cpu().tolist(),
-                            result.boxes.conf.cpu().tolist(),
-                        ):
-                            x1, y1, x2, y2 = map(int, box)
-                            subjects.append(dict(frame_index=frame_index, timestamp_seconds=timestamp,
-                                               track_id=track_id, x1=x1, y1=y1, x2=x2, y2=y2,
-                                               confidence=confidence))
-                if not scene and target_ids is None and subjects:
-                    locked = max(subjects, key=lambda p: (p['x2']-p['x1'])*(p['y2']-p['y1']))['track_id']
-                    target_ids = {locked}
-                    print(f'Locked target ID {locked} (largest subject at first detection).', flush=True)
-                target = None
-                for subject in subjects:
-                    is_target = target_ids is not None and subject['track_id'] in target_ids
-                    writer.writerow({**subject, 'is_target': is_target})
-                    # If two chosen IDs share a frame, follow the larger box.
-                    if is_target and (target is None or _area(subject) > _area(target)):
-                        target = subject
-                target_presence.append(target is not None)
-                if scene or target is not None:
-                    target_frames += int(target is not None)
-                    if timestamp + 1e-9 >= next_sample_time:
-                        filename = f'candidates/frame_{frame_index:07d}.jpg'
-                        write_image(output / filename, frame, jpeg=True)
-                        if scene:
-                            candidate = {'frame_index': frame_index, 'timestamp_seconds': timestamp,
-                                         'image': filename}
-                            bbox = [0, 0, frame_width, frame_height]
-                        else:
-                            # The target box is drawn only on the final picks (best_target/).
-                            candidate = {**target, 'image': filename}
-                            bbox = [target[key] for key in ('x1', 'y1', 'x2', 'y2')]
-                        # Score the decoded frame itself, not the stored JPEG, so scores are unchanged.
-                        candidate['sharpness_raw'] = tenengrad_sharpness(frame, bbox)
-                        if scorer is None:
-                            scorer = AestheticScorer.shared(args.aesthetic_device)
-                        candidate['aesthetic_score'] = scorer.score_frame(frame, f'frame {frame_index}')
-                        print(f'Aesthetic {len(candidates) + 1}: frame {frame_index}, {timestamp:.2f}s, '
-                              f'raw {candidate["aesthetic_score"]:.3f}', flush=True)
-                        candidates.append(candidate)
-                        next_sample_time = timestamp + args.sample_seconds
-                frame_index += 1
-                if frame_index % max(1, round(fps * 2)) == 0:
-                    print(f'Tracked {timestamp:.1f}s; saved {len(candidates)} candidates.', flush=True)
+        # tracks.csv (every subject box per frame) is switched off:
+        # with (output / 'tracks.csv').open('w', newline='', encoding='utf-8') as handle:
+        # fields = ['frame_index', 'timestamp_seconds', 'track_id', 'x1', 'y1', 'x2', 'y2', 'confidence', 'is_target']
+        # writer = csv.DictWriter(handle, fieldnames=fields)
+        # writer.writeheader()
+        print('Sampling video frames...' if scene else 'Reading subject tracks...', flush=True)
+        while True:
+            timestamp = frame_index / fps
+            if args.max_seconds is not None and timestamp >= args.max_seconds:
+                break
+            success, frame = capture.read()
+            if not success:
+                break
+            subjects = []
+            if not scene:
+                subjects = [track['frames'][frame_index] for track in scan['tracks'] if frame_index in track['frames']]
+            if not scene and target_ids is None and subjects:
+                locked = max(subjects, key=_area)['track_id']
+                target_ids = {locked}
+                print(f'Locked target ID {locked} (largest subject at first detection).', flush=True)
+            target = None
+            for subject in subjects:
+                is_target = target_ids is not None and subject['track_id'] in target_ids
+                # writer.writerow({**subject, 'is_target': is_target})
+                # If two chosen IDs share a frame, follow the larger box.
+                if is_target and (target is None or _area(subject) > _area(target)):
+                    target = subject
+            target_presence.append(target is not None)
+            if scene or target is not None:
+                target_frames += int(target is not None)
+                if timestamp + 1e-9 >= next_sample_time:
+                    # candidates/ JPEG previews are switched off:
+                    # filename = f'candidates/frame_{frame_index:07d}.jpg'
+                    # write_image(output / filename, frame, jpeg=True)
+                    if scene:
+                        candidate = {'frame_index': frame_index, 'timestamp_seconds': timestamp}
+                        bbox = [0, 0, frame_width, frame_height]
+                    else:
+                        candidate = dict(target)
+                        bbox = [target[key] for key in ('x1', 'y1', 'x2', 'y2')]
+                    # Score the decoded frame itself (full quality).
+                    candidate['sharpness_raw'] = tenengrad_sharpness(frame, bbox)
+                    if scorer is None:
+                        scorer = AestheticScorer.shared(args.aesthetic_device)
+                    candidate['aesthetic_score'] = scorer.score_frame(frame, f'frame {frame_index}')
+                    print(f'Aesthetic {len(candidates) + 1}: frame {frame_index}, {timestamp:.2f}s, '
+                          f'raw {candidate["aesthetic_score"]:.3f}', flush=True)
+                    candidates.append(candidate)
+                    next_sample_time = timestamp + args.sample_seconds
+            frame_index += 1
+            if frame_index % max(1, round(fps * 2)) == 0:
+                print(f'Tracked {timestamp:.1f}s; saved {len(candidates)} candidates.', flush=True)
     finally:
         capture.release()
 
@@ -294,7 +285,7 @@ def run(args):
     summary_path = output / 'summary.json'
     summary_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
     if not candidates:
-        raise ValueError(f'No candidate frames for target {target_label}. See {output / "tracks.csv"}.')
+        raise ValueError(f'No candidate frames for target {target_label}.')
 
     weights = score_candidates(
         candidates=candidates,
@@ -317,50 +308,53 @@ def run(args):
         'area_ratio', 'size_score', 'edge_clearance_score',
         'track_stability_score', 'visibility_score', 'composition_score', 'score',
     ]
-    save_csv(output / 'scores.csv', sorted(candidates, key=lambda c: -c['score']), fields)
+    # scores.csv (every candidate's scores) is switched off:
+    # save_csv(output / 'scores.csv', sorted(candidates, key=lambda c: -c['score']), fields)
     best = select_best(candidates, args.top_k, args.min_gap)
     # Re-decode the selected frames (and the aesthetic-only baseline) at full quality.
-    aesthetic_top = min(candidates, key=lambda c: (-c['aesthetic_score'], c['frame_index']))
-    full_frames = read_frames(source, [c['frame_index'] for c in best] + [aesthetic_top['frame_index']])
-    for candidate in best + [aesthetic_top]:
+    top_aesthetic = aesthetic_top(candidates)
+    full_frames = read_frames(source, [c['frame_index'] for c in best] + [top_aesthetic['frame_index']])
+    for candidate in best + [top_aesthetic]:
         if candidate['frame_index'] not in full_frames:
             raise OSError(f'Cannot re-decode frame {candidate["frame_index"]} from {source}')
-    cards = []
+    # cards = []
     for rank, candidate in enumerate(best, 1):
         frame = full_frames[candidate['frame_index']]
         filename = f'best/{rank:02d}_frame_{candidate["frame_index"]:07d}.png'
         write_image(output / filename, frame)
         target_filename = ''
-        if not scene:
-            target_filename = f'best_target/{rank:02d}_frame_{candidate["frame_index"]:07d}.png'
-            write_image(output / target_filename, draw_target(frame, candidate))
+        # best_target/ (picks with the target box) is switched off:
+        # if not scene:
+            # target_filename = f'best_target/{rank:02d}_frame_{candidate["frame_index"]:07d}.png'
+            # write_image(output / target_filename, draw_target(frame, candidate))
         candidate = {**candidate, 'rank': rank, 'image': filename, 'target_image': target_filename}
         best[rank - 1] = candidate
-        cards.append(f'<figure><a href="{filename}"><img src="{filename}" alt="Rank {rank}"></a>'
-                     f'<figcaption>#{rank} · Final {candidate["score"]:.3f} · '
-                     f'Aesthetic {candidate["aesthetic_normalized"]:.3f} · '
-                     f'Sharpness {candidate["sharpness_score"]:.3f} · '
-                     + (f'Visibility {candidate["visibility_score"]:.3f} · '
-                        f'Composition {candidate["composition_score"]:.3f} · ' if not scene else '') +
-                     f'{candidate["timestamp_seconds"]:.2f}s · Frame {candidate["frame_index"]}'
-                     + (f' · Subject ID {target_label}' if not scene else '') + '</figcaption>'
-                     + (f'<details><summary>Show target box</summary><a href="{target_filename}"><img src="{target_filename}" alt="Target ID {target_label}"></a></details>' if not scene else '') + '</figure>')
+        # cards.append(f'<figure><a href="{filename}"><img src="{filename}" alt="Rank {rank}"></a>'
+                     # f'<figcaption>#{rank} · Final {candidate["score"]:.3f} · '
+                     # f'Aesthetic {candidate["aesthetic_normalized"]:.3f} · '
+                     # f'Sharpness {candidate["sharpness_score"]:.3f} · '
+                     # + (f'Visibility {candidate["visibility_score"]:.3f} · '
+                        # f'Composition {candidate["composition_score"]:.3f} · ' if not scene else '') +
+                     # f'{candidate["timestamp_seconds"]:.2f}s · Frame {candidate["frame_index"]}'
+                     # + (f' · Subject ID {target_label}' if not scene else '') + '</figcaption>'
+                     # + (f'<details><summary>Show target box</summary><a href="{target_filename}"><img src="{target_filename}" alt="Target ID {target_label}"></a></details>' if not scene else '') + '</figure>')
     save_csv(output / 'best_frames.csv', best, ['rank'] + fields)
-    (output / 'index.html').write_text(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Video Moment Finder</title>'
-        '<style>body{font:16px system-ui;margin:32px;background:#f4f4f4} '
-        'main{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px}'
-        'figure{margin:0;background:white;padding:12px}img{width:100%}figcaption{padding:12px 0}</style>'
-        f'<h1>Best Video Moments</h1><p>{html.escape(source.name)} · {"Entire scene" if scene else f"Target ID {target_label}"}</p>'
-        f'<p>Ranking: {"Scene" if scene else html.escape(ranking_preset)}.</p><main>'
-        + ''.join(cards) + '</main></html>', encoding='utf-8',
-    )
+    # index.html gallery is switched off:
+    # (output / 'index.html').write_text(
+        # '<!doctype html><html lang="en"><meta charset="utf-8"><title>Video Moment Finder</title>'
+        # '<style>body{font:16px system-ui;margin:32px;background:#f4f4f4} '
+        # 'main{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px}'
+        # 'figure{margin:0;background:white;padding:12px}img{width:100%}figcaption{padding:12px 0}</style>'
+        # f'<h1>Best Video Moments</h1><p>{html.escape(source.name)} · {"Entire scene" if scene else f"Target ID {target_label}"}</p>'
+        # f'<p>Ranking: {"Scene" if scene else html.escape(ranking_preset)}.</p><main>'
+        # + ''.join(cards) + '</main></html>', encoding='utf-8',
+    # )
     baselines = save_baselines(source, output, candidates, source_frame_count, full_frames, thumbnail)
     summary.update(status='complete', selected_count=len(best), metric_weights=weights,
                    baselines=baselines)
     summary_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
     print(f'Done. Selected {len(best)} of {len(candidates)} candidates.', flush=True)
-    print(f'Open gallery: {output.resolve() / "index.html"}', flush=True)
+    # print(f'Open gallery: {output.resolve() / "index.html"}', flush=True)
     if len(best) < args.top_k:
         print('Fewer frames selected: limited target candidates and/or minimum time gap.', flush=True)
     return output
@@ -373,7 +367,7 @@ def build_parser():
     parser.add_argument('--model', default='yolo26s.pt')
     parser.add_argument('--device', default='cpu', help='YOLO device, e.g. cpu or mps')
     parser.add_argument('--aesthetic-device', default='cpu', choices=['cpu', 'mps', 'cuda'])
-    parser.add_argument('--confidence', type=float, default=0.25)
+    parser.add_argument('--confidence', type=float, default=DETECTION_CONFIDENCE)
     parser.add_argument('--target-id', type=int, help='Specific track ID; otherwise lock first largest subject')
     parser.add_argument('--sample-seconds', type=float, default=0.5)
     parser.add_argument('--top-k', type=int, default=5)

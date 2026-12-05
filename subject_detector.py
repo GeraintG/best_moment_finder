@@ -44,6 +44,9 @@ SUBJECT_CLASS_NAMES = (
     "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
     "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
 )
+# Detection confidence for every scan; matches track_high_thresh and new_track_thresh
+# in botsort_reid.yaml.
+DETECTION_CONFIDENCE = 0.25
 MOVED_BOX_FRAMES = 15  # fix A: how long a lost track keeps its camera-moved box (0.5 s)
 GMC_SHORT_SIDE = 540  # fix B
 
@@ -161,7 +164,7 @@ class SubjectDetector:
     def __init__(
         self,
         model: str = "yolo26n.pt",
-        confidence: float = 0.25,
+        confidence: float = DETECTION_CONFIDENCE,
         device: str | None = None,
     ) -> None:
         if not 0.0 <= confidence <= 1.0:
