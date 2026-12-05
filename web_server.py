@@ -34,11 +34,13 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import cv2
 
-from live_photo import LIVE_PHOTO_STILL_EXTENSIONS, MOTION_PHOTO_EXTENSIONS, is_motion_photo, prepare_source
+from live_photo import (LIVE_PHOTO_STILL_EXTENSIONS, MOTION_PHOTO_EXTENSIONS, PHOTO_EXTENSIONS,
+                        describe, is_motion_photo, prepare_source)
 from subject_detector import INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 
 WEB_DIR = PROJECT_DIR / "web"
 CACHE_DIR = OUTPUT_DIR / "_web"  # video thumbnails and subject crops shown on the page
+REJECTED_DIR = INPUT_DIR / "_rejected"  # uploads that held no usable video, kept for checking
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 UPLOAD_EXTENSIONS = VIDEO_EXTENSIONS | MOTION_PHOTO_EXTENSIONS | LIVE_PHOTO_STILL_EXTENSIONS
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
@@ -66,6 +68,21 @@ def safe_upload_name(name: str) -> str:
     stem = "".join(c if (c.isascii() and c.isalnum()) or c in "-_" else "_" for c in path.stem).strip("_")
     suffix = path.suffix.lower() if path.suffix.lower() in UPLOAD_EXTENSIONS else ".mp4"
     return f"{stem or 'upload'}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{suffix}"
+
+
+def phone_of(user_agent: str) -> str:
+    if re.search(r"iPhone|iPad|iPod", user_agent):
+        return "iPhone"
+    match = re.search(r"Android [\d.]+; ([^;)]+)", user_agent)
+    return f"Android ({match[1].strip()})" if match else ("Android" if "Android" in user_agent else "other")
+
+
+def no_video_message(name: str, phone: str) -> str:
+    if phone == "iPhone":
+        return (f"{name} arrived as a still photo: iPhone uploads only the photo part of a Live Photo. "
+                "In Photos, open it, tap Share, choose Save as Video, then upload that video.")
+    return (f"{name} has no video inside, so it is a plain photo. Take the picture with Motion photo "
+            "turned on, or upload a video.")
 
 
 def file_url(path: str | Path) -> str:
@@ -204,8 +221,9 @@ class ProgressTee:
     def write(self, text: str) -> int:
         self.stream.write(text)
         self.buffer += text
-        while "\n" in self.buffer:
-            line, self.buffer = self.buffer.split("\n", 1)
+        # Progress bars redraw with \r instead of \n: treat both as line ends.
+        *lines, self.buffer = re.split(r"[\r\n]", self.buffer)
+        for line in lines:
             for pattern, fields in self.PATTERNS:
                 match = pattern.search(line)
                 if match:
@@ -215,6 +233,13 @@ class ProgressTee:
 
     def flush(self) -> None:
         self.stream.flush()
+
+    def isatty(self) -> bool:
+        return False  # libraries then print plain text instead of terminal tricks
+
+    def __getattr__(self, name):
+        # Anything else a library asks of sys.stdout (encoding, fileno, ...) comes from the real one.
+        return getattr(self.stream, name)
 
 
 def scan_work(record: dict):
@@ -527,10 +552,18 @@ class Handler(BaseHTTPRequestHandler):
             destination.unlink(missing_ok=True)
             self.close_connection = True
             return self.fail("The upload was interrupted. Try again.")
+        phone = phone_of(self.headers.get("User-Agent", ""))
+        details = describe(destination.read_bytes()) if suffix in PHOTO_EXTENSIONS else {}
+        print(f"Upload: {name!r} {length} bytes, browser type {self.headers.get('X-File-Type') or '?'}, "
+              f"phone {phone}" + (f", photo {details}" if details else ""), flush=True)
         try:
             record = register_video(destination, Path(name).name)
         except ValueError as error:
-            destination.unlink(missing_ok=True)
+            REJECTED_DIR.mkdir(parents=True, exist_ok=True)
+            destination.replace(REJECTED_DIR / destination.name)
+            print(f"  rejected, kept as {REJECTED_DIR / destination.name}: {error}", flush=True)
+            if details and not details["video_bytes"]:
+                return self.fail(no_video_message(Path(name).name, phone))
             return self.fail(str(error))
         self.send_json(public_video(record))
 

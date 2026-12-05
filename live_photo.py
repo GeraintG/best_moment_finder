@@ -7,9 +7,15 @@ iPhone Live Photo
     with the same name in the same folder.
 
 Android motion photo
-    One JPEG with an MP4 appended after the image data (Google "Motion Photos",
-    e.g. PXL_*.MP.jpg or MVIMG_*.jpg; Samsung "Motion photo"). The MP4 is cut out
-    into input/.motion/ and that file is analysed.
+    One JPEG or HEIC with an MP4 stored after the image data (Google "Motion Photos",
+    e.g. PXL_*.MP.jpg or MVIMG_*.jpg, HEIC ones in an "mpvd" box; Samsung "Motion
+    photo", which is a .heic when "High efficiency pictures" is on). The MP4 is cut
+    out into input/.motion/ and that file is analysed.
+
+Phones and browsers
+    iPhone Safari uploads only the still image of a Live Photo (as .jpeg), so no
+    video reaches the server: save it as a video in Photos first. Android browsers
+    hand over the photo file itself, so a motion photo keeps its video.
 
 prepare_source() turns any accepted input into a video path that OpenCV and
 FFmpeg can open; ordinary videos are returned unchanged.
@@ -24,7 +30,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 MOTION_CACHE_DIR = PROJECT_DIR / "input" / ".motion"
 
 MOTION_PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
-LIVE_PHOTO_STILL_EXTENSIONS = {".heic", ".heif"}
+LIVE_PHOTO_STILL_EXTENSIONS = {".heic", ".heif"}  # iPhone still, or a Samsung motion photo
+PHOTO_EXTENSIONS = MOTION_PHOTO_EXTENSIONS | LIVE_PHOTO_STILL_EXTENSIONS
 
 
 def _mp4_end(data: bytes, start: int) -> int | None:
@@ -56,9 +63,17 @@ def _mp4_end(data: bytes, start: int) -> int | None:
     return None
 
 
+def _is_heif(data: bytes) -> bool:
+    return data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"heim", b"heis", b"mif1", b"msf1", b"avif")
+
+
 def find_embedded_mp4(data: bytes) -> tuple[int, int] | None:
-    """Return (start, end) of the MP4 inside a JPEG motion photo, or None."""
-    if not data.startswith(b"\xff\xd8"):
+    """Return (start, end) of the MP4 inside a JPEG or HEIC motion photo, or None.
+
+    The search starts after byte 6, so a HEIC's own ftyp box (at byte 4) is skipped;
+    the HEIC's boxes have no moov, so they can never pass for the video either.
+    """
+    if not (data.startswith(b"\xff\xd8") or _is_heif(data)):
         return None
     index = data.find(b"ftyp", 6)
     while index != -1:
@@ -69,9 +84,33 @@ def find_embedded_mp4(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def describe(data: bytes) -> dict:
+    """What a photo file holds, for diagnosing uploads that carry no video."""
+    if data.startswith(b"\xff\xd8"):
+        container = "jpeg"
+    elif data[4:8] == b"ftyp":
+        container = "isobmff:" + data[8:12].decode("latin-1")
+    else:
+        container = "unknown"
+    brands, index = [], data.find(b"ftyp")
+    while index != -1 and len(brands) < 6:
+        brands.append(f"{index - 4}:{data[index + 4:index + 8].decode('latin-1', 'replace')}")
+        index = data.find(b"ftyp", index + 1)
+    found = find_embedded_mp4(data)
+    return {
+        "bytes": len(data),
+        "container": container,
+        "ftyp_boxes": brands,
+        "samsung_marker": b"MotionPhoto_Data" in data,
+        "mpvd_box": b"mpvd" in data,
+        "xmp_motion_photo": any(key in data for key in (b"GCamera:MotionPhoto", b"GCamera:MicroVideo", b"Camera:MotionPhoto")),
+        "video_bytes": found[1] - found[0] if found else 0,
+    }
+
+
 def is_motion_photo(path: str | Path) -> bool:
     path = Path(path)
-    if path.suffix.lower() not in MOTION_PHOTO_EXTENSIONS or not path.is_file():
+    if path.suffix.lower() not in PHOTO_EXTENSIONS or not path.is_file():
         return False
     return find_embedded_mp4(path.read_bytes()) is not None
 
@@ -88,8 +127,8 @@ def extract_motion_video(path: str | Path, cache_dir: str | Path = MOTION_CACHE_
     found = find_embedded_mp4(data)
     if found is None:
         raise ValueError(
-            f"{path.name} has no embedded video. Only motion photos can be analysed "
-            "(Android Motion photo / Top Shot turned on when the picture was taken)."
+            f"{path.name} has no video inside. Only motion photos can be analysed "
+            "(Motion photo turned on when the picture was taken)."
         )
     start, end = found
     video = data[start:end]
@@ -116,13 +155,17 @@ def prepare_source(path: str | Path, cache_dir: str | Path = MOTION_CACHE_DIR) -
     suffix = path.suffix.lower()
     if suffix in LIVE_PHOTO_STILL_EXTENSIONS:
         video = _live_photo_video(path)
-        if video is None:
-            raise ValueError(
-                f"{path.name} is the still image of an iPhone Live Photo and holds no video. "
-                f"Use the .MOV file with the same name ({path.stem}.MOV) instead."
-            )
-        print(f"Live Photo: using {video.name} for {path.name}.", flush=True)
-        return video
+        if video is not None:  # iPhone Live Photo copied to a computer: .HEIC + .MOV
+            print(f"Live Photo: using {video.name} for {path.name}.", flush=True)
+            return video
+        if is_motion_photo(path):  # Samsung / Google motion photo saved as HEIC
+            video = extract_motion_video(path, cache_dir)
+            print(f"Motion photo: extracted the video of {path.name} to {video}.", flush=True)
+            return video
+        raise ValueError(
+            f"{path.name} has no video inside. For an iPhone Live Photo use the .MOV file "
+            f"with the same name ({path.stem}.MOV); for a Samsung photo, turn on Motion photo."
+        )
     if suffix in MOTION_PHOTO_EXTENSIONS:
         video = extract_motion_video(path, cache_dir)
         print(f"Motion photo: extracted the video of {path.name} to {video}.", flush=True)

@@ -172,7 +172,7 @@
         <label class="upload-drop">
           ${icon.upload}
           <strong>Record or choose a video</strong>
-          <span>A video, an iPhone Live Photo saved as video, or an Android motion photo (.jpg)</span>
+          <span>A video, an iPhone Live Photo saved as video, or an Android motion photo</span>
           ${fileInput('Record or choose a video')}
         </label>`;
       return;
@@ -308,12 +308,10 @@
       ext = file.type === 'video/quicktime' ? '.mov' : '.mp4';
       name += ext;
     }
-    if (ext === '.heic' || ext === '.heif') {
-      state.error = 'This is the still photo of a Live Photo, so it has no video. In Photos, open it, tap Share, choose "Save as Video", then upload that video.';
-      return renderAnalyze();
-    }
+    // .heic is sent too: a Samsung motion photo is a .heic with its video inside.
+    // The server checks every photo and explains when it holds no video.
     if (!ALLOWED.includes(ext)) {
-      state.error = 'Upload a video, or an Android motion photo (.jpg).';
+      state.error = 'Upload a video or a motion photo.';
       return renderAnalyze();
     }
     state.error = '';
@@ -322,6 +320,7 @@
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/upload?name=' + encodeURIComponent(name));
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Type', file.type || 'unknown');  // logged by the server for diagnosis
     xhr.upload.onprogress = (e) => {
       if (!e.lengthComputable || !state.uploading) return;
       state.uploading.pct = Math.round((e.loaded / e.total) * 100);
