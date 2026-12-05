@@ -581,7 +581,6 @@
           <p class="note">${subtitle}</p>
         </div>
         ${cards || '<p class="note">No frames were picked. Try a shorter sample interval or a smaller minimum gap in Advanced.</p>'}
-        <p class="note small">On iPhone, tap a picture to open it, then press and hold it to save it to Photos.</p>
         <details class="fold">
           <summary>Advanced · Scores ${icon.chevron}</summary>
           <div class="fold-body table-box">
