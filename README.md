@@ -43,13 +43,10 @@ Put `test.mp4` in `input/` or pass a path to your video.
 
 ```powershell
 python moment_finder.py test.mp4 --top-k 5
-python subject_detector.py test.mp4
 ```
 
 `moment_finder.py` ranks frames. Use `--ranking-preset clear-subject` to give
 sharpness more weight, or `--help` for the other presets and settings.
-`subject_detector.py` draws labelled boxes around people, animals and vehicles on an
-image or video.
 The command-line ranking defaults to tracking the largest subject (person, animal or
 vehicle) at the first detection. Tracking settings are in `botsort_reid.yaml`; ReID uses YOLO features
 when compatible (`with_reid: True`, `model: auto`).
@@ -303,11 +300,14 @@ more likely that two people who cross get each other's IDs.
 
 ```powershell
 python -m unittest discover -s tests
-python scripts/check_aesthetic.py path\to\image.jpg
+python 可行性验证/check_aesthetic.py path\to\image.jpg
 ```
 
-`scripts/check_aesthetic.py` is a manual check that prints the aesthetic score
-of one image (default `input/person.jpg`); it loads the full model.
+`可行性验证/` (feasibility checks) keeps the scripts written at the start of the
+project to see whether a part works on its own. They are not used by the app.
+`check_aesthetic.py` prints the aesthetic score of one image; it loads the full
+model. The first detection check (drawing boxes on an image or video) has been
+removed from `subject_detector.py`; it is in the Git history.
 
 ## Future work: identity across hard cuts and re-entries
 

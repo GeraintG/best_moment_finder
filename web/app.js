@@ -539,7 +539,7 @@
         ${job && job.status === 'queued' ? '<p class="note">Waiting for the job before this one to finish.</p>' : ''}
         <ol class="steps">${items}</ol>
         ${error ? `<p class="error" role="alert">${esc(error)}</p><a class="outline wide" href="#/">Back to settings</a>`
-          : `<p class="note">${warning ? esc(warning) : 'Keep this page open. If the phone locks, open the page again; the analysis keeps running on the computer.'}</p>`}
+          : `<p class="note">${warning ? esc(warning) : 'Keep this page open.'}</p>`}
       </main>`;
   }
 

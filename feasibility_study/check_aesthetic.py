@@ -1,6 +1,6 @@
 """Manual check: print the Aesthetic Predictor V2.5 score for one image.
 
-Usage: python scripts/check_aesthetic.py [image]   (default: input/person.jpg)
+Usage: python 可行性验证/check_aesthetic.py [image]   (default: input/person.jpg)
 Not a unit test: it loads (and may download) the full model.
 """
 import argparse
