@@ -12,10 +12,15 @@ Algorithm
               d. an unmatched track is "lost" and can be matched again for
                  track_buffer frames (90, ~3 s); an unmatched box starts a new ID.
 3. Fixes    Patches to Ultralytics 8.4.158, applied when this module is imported:
-              A. Re-entry (_freeze_lost_tracks): a lost track keeps the last box it
-                 was seen in, without motion or GMC (camera turns away and back).
-                 For MOVED_BOX_FRAMES it also keeps a copy moved by GMC (someone
-                 briefly hidden while the camera moves); either box can match.
+              A. Lost tracks (_freeze_lost_tracks), decided when a track is lost:
+                 - it left the frame (last box touches an edge and moves towards
+                   it): the track keeps the last box it was seen in, without motion
+                   or GMC (camera turns away and back). For MOVED_BOX_FRAMES it also
+                   keeps a copy moved by GMC (someone briefly hidden while the camera
+                   moves); either box can match;
+                 - it was hidden inside the frame (behind an obstacle or another
+                   person): the box keeps moving at its last speed and follows GMC,
+                   like Ultralytics' own prediction, but keeps its size.
               B. Fast GMC (_scale_gmc_to_frame): GMC works on a frame whose short
                  side is at most GMC_SHORT_SIDE (4K is shrunk 4x instead of 2x).
               C. Same class (_match_same_class_only): a track never continues as a
@@ -48,11 +53,33 @@ SUBJECT_CLASS_NAMES = (
 # in botsort_reid.yaml.
 DETECTION_CONFIDENCE = 0.25
 MOVED_BOX_FRAMES = 15  # fix A: how long a lost track keeps its camera-moved box (0.5 s)
+# Fix A: a box this close to an edge (share of the frame width or height) counts as
+# touching it when deciding whether a lost track left the frame.
+EDGE_MARGIN = 0.02
+_frame_size: list = [None]  # (height, width) of the frame being tracked
 GMC_SHORT_SIDE = 540  # fix B
 
 
+def _left_frame(track) -> bool:
+    """Fix A: did this just-lost track leave the frame?
+
+    True when its last box touches an edge and it was moving towards that edge. A box
+    that only touches an edge (feet cut off by the bottom while walking sideways) was
+    hidden inside the frame instead. Unknown frame size: treated as leaving.
+    """
+    if _frame_size[0] is None:
+        return True
+    height, width = _frame_size[0]
+    x1, y1, x2, y2 = track.xyxy
+    vx, vy = track.mean[4], track.mean[5]  # centre velocity, pixels per frame
+    mx, my = max(2.0, EDGE_MARGIN * width), max(2.0, EDGE_MARGIN * height)
+    return ((x1 <= mx and vx < 0) or (x2 >= width - mx and vx > 0)
+            or (y1 <= my and vy < 0) or (y2 >= height - my and vy > 0))
+
+
 def _freeze_lost_tracks() -> None:
-    """Fix A: keep a lost track where it was last seen (plus a short-lived camera-moved copy)."""
+    """Fix A: a track that left the frame stays where it was last seen (plus a short-lived
+    camera-moved copy); a track hidden inside the frame keeps moving at its last speed."""
     from ultralytics.trackers import byte_tracker
     from ultralytics.trackers.basetrack import TrackState
     from ultralytics.trackers.bot_sort import BOTrack
@@ -60,6 +87,15 @@ def _freeze_lost_tracks() -> None:
 
     if getattr(byte_tracker.multi_gmc, "_vmf_frozen", False):
         return
+
+    original_update = byte_tracker.BYTETracker.update  # BOTSORT inherits it
+
+    def update(self, results, img=None, *args, **kwargs):
+        if img is not None:
+            _frame_size[0] = img.shape[:2]  # the original frame, same coordinates as the boxes
+        return original_update(self, results, img, *args, **kwargs)
+
+    byte_tracker.BYTETracker.update = update
 
     for track_class in (byte_tracker.STrack, BOTrack):
         original = track_class.multi_predict
@@ -71,24 +107,34 @@ def _freeze_lost_tracks() -> None:
                 if track.state == TrackState.Tracked:
                     track._vmf_seen = track.mean[:4].copy()
                     track.__dict__.pop("_vmf_moved", None)
+                    track._vmf_hidden = False
                     continue
                 track.mean = track.mean.copy()
                 seen = track.__dict__.pop("_vmf_seen", None)
                 if seen is not None:  # first lost frame
-                    track.mean[:4] = seen
-                    track._vmf_moved = seen[:2].copy()
-                    track._vmf_lost_frames = 0
-                track.mean[4:] = 0  # no velocity
+                    track.mean[2:4] = seen[2:4]  # undo the extra step's change of size
+                    track._vmf_hidden = not _left_frame(track)
+                    if not track._vmf_hidden:
+                        track.mean[:2] = seen[:2]  # and of position
+                        track._vmf_moved = seen[:2].copy()
+                        track._vmf_lost_frames = 0
+                if getattr(track, "_vmf_hidden", False):
+                    track.mean[6:] = 0  # hidden inside the frame: keep moving, keep the size
+                else:
+                    track.mean[4:] = 0  # left the frame (or a new track): no velocity
             _original(stracks)
 
         track_class.multi_predict = staticmethod(multi_predict)
 
     original_gmc = byte_tracker.multi_gmc
 
+    def frozen(track) -> bool:
+        return track.state == TrackState.Lost and not getattr(track, "_vmf_hidden", False)
+
     def multi_gmc(stracks, H):
-        original_gmc([track for track in stracks if track.state != TrackState.Lost], H)
+        original_gmc([track for track in stracks if not frozen(track)], H)
         for track in stracks:
-            if track.state == TrackState.Lost and getattr(track, "_vmf_moved", None) is not None:
+            if frozen(track) and getattr(track, "_vmf_moved", None) is not None:
                 track._vmf_lost_frames += 1
                 if track._vmf_lost_frames > MOVED_BOX_FRAMES:
                     track._vmf_moved = None
