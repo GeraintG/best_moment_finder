@@ -53,7 +53,7 @@ def scan_subjects(source, model, device, confidence, progress=None):
             break
         result = detector.model.track(
             source=frame, persist=True, tracker=str(PROJECT_DIR / 'botsort_reid.yaml'),
-            classes=detector.subject_class_ids, conf=confidence, device=device, verbose=False,
+            classes=detector.subject_class_ids, conf=confidence, imgsz=960, device=device, verbose=False,
         )[0]
         height, width = frame.shape[:2]
         features = _reid_features(detector)

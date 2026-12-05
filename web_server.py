@@ -12,7 +12,7 @@ Uploads are copied into input/ like the Gradio app's, so they also show up in th
 Testing panel and in app.py. Results are the usual output/<video>_moments_<time>/
 folders written by moment_finder.run().
 
-Public mode (MOMENT_FINDER_PUBLIC=1, set by the Hugging Face Space's Dockerfile): the
+Public mode (MOMENT_FINDER_PUBLIC=1): the
 Testing panel and its input/ endpoints are off, so visitors never see each other's
 uploads; replacing a video also deletes the uploaded file; rejected uploads are not
 kept. MOMENT_FINDER_MAX_UPLOAD_MB caps the upload size (default 2048), and

@@ -21,6 +21,10 @@ Algorithm
                  side is at most GMC_SHORT_SIDE (4K is shrunk 4x instead of 2x).
               C. Same class (_match_same_class_only): a track never continues as a
                  box of another class (a person in front of a car).
+              D. Crossings (_guard_person_crossings): while people are close, a
+                 person track only takes a box whose clothing colour (parts not
+                 covered by the other boxes) matches its reference (>= 0.80); a lost
+                 track waits until the box's colour can be measured.
 4. Stitch   After the scan, tracklet_stitching.py joins IDs that are the same
             subject seen again after a longer gap (behind an obstacle for a few
             seconds), by appearance, size and position.
@@ -160,9 +164,105 @@ def _match_same_class_only() -> None:
     matching.iou_distance = iou_distance
 
 
+def _guard_person_crossings() -> None:
+    """Keep a clean clothing reference and reject mismatched people during crossings."""
+    from ultralytics.trackers.basetrack import TrackState
+    from ultralytics.trackers.bot_sort import BOTSORT
+    from ultralytics.trackers.utils import matching
+    from tracklet_stitching import colour_histogram, colour_similarity
+
+    original_update = BOTSORT.update
+    original_iou = matching.iou_distance
+    if getattr(original_update, "_vmf_crossings", False):
+        return
+
+    def update(self, results, img=None, *args, **kwargs):
+        people = np.flatnonzero(results.cls == 0)
+        boxes = results.xyxy[people]
+        descriptors = {}
+        for slot, (index, (left, top, right, bottom)) in enumerate(zip(people, boxes)):
+            if img is None:
+                continue
+            x1, x2 = np.clip([int(left), int(right)], 0, img.shape[1])
+            y1, y2 = np.clip([int(top), int(bottom)], 0, img.shape[0])
+            # Include approaching people before their detection boxes actually overlap.
+            margin = (right - left) * 0.5
+            nearby = ((boxes[:, 0] < right + margin) & (boxes[:, 2] > left - margin)
+                      & (boxes[:, 1] < bottom) & (boxes[:, 3] > top))
+            nearby[slot] = False
+            crop = img[y1:y2, x1:x2]
+            visible = None
+            if nearby.any():
+                visible = np.ones(crop.shape[:2], dtype=bool)
+                # Exclude the intersections with the other person detections.
+                for x_left, y_top, x_right, y_bottom in boxes[nearby].astype(int):
+                    mx1, mx2 = np.clip([x_left - x1, x_right - x1], 0, crop.shape[1])
+                    my1, my2 = np.clip([y_top - y1, y_bottom - y1], 0, crop.shape[0])
+                    visible[my1:my2, mx1:mx2] = False
+            descriptors[int(index)] = (colour_histogram(crop, visible), bool(nearby.any()))
+        self._vmf_descriptors = descriptors
+        try:
+            output = original_update(self, results, img, *args, **kwargs)
+            for track in self.tracked_stracks:
+                colour, crowded = descriptors.get(track.idx, (None, False))
+                if track.frame_id != self.frame_id:
+                    continue
+                if crowded:
+                    track._vmf_guard_until = self.frame_id + 15
+                if colour is None:
+                    continue
+                old = getattr(track, "_vmf_clean_colour", None)
+                # A usable masked crop can initialize a reference during a crossing.
+                # Preserve an existing reference until people separate.
+                if old is None:
+                    track._vmf_clean_colour = colour
+                elif self.frame_id > getattr(track, "_vmf_guard_until", -1):
+                    track._vmf_clean_colour = 0.85 * old + 0.15 * colour
+            return output
+        finally:
+            self._vmf_descriptors = {}
+
+    original_init = BOTSORT.init_track
+
+    def init_track(self, results, img=None):
+        detections = original_init(self, results, img)
+        for detection in detections:
+            detection._vmf_source = self
+        return detections
+
+    def iou_distance(tracks, detections):
+        cost = original_iou(tracks, detections)
+        for j, detection in enumerate(detections):
+            tracker = getattr(detection, "_vmf_source", None)
+            # Only fresh detections in an association pass have an unassigned ID.
+            if tracker is None or detection.track_id or detection.cls != 0:
+                continue
+            colour, crowded = tracker._vmf_descriptors.get(detection.idx, (None, False))
+            for i in np.flatnonzero(cost[:, j] < 1):
+                track = tracks[i]
+                if not (crowded or tracker.frame_id <= getattr(track, "_vmf_guard_until", -1)):
+                    continue
+                reference = getattr(track, "_vmf_clean_colour", None)
+                if reference is None:
+                    continue
+                if colour is None:
+                    # Wait for usable appearance evidence before recovering a lost ID.
+                    if track.state == TrackState.Lost:
+                        cost[i, j] = 1.0
+                elif colour_similarity(reference, colour) < 0.80:
+                    cost[i, j] = 1.0
+        return cost
+
+    update._vmf_crossings = True
+    BOTSORT.update = update
+    BOTSORT.init_track = init_track
+    matching.iou_distance = iou_distance
+
+
 _freeze_lost_tracks()
 _scale_gmc_to_frame()
 _match_same_class_only()
+_guard_person_crossings()
 
 
 class SubjectDetector:

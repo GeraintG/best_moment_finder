@@ -47,21 +47,32 @@ _CHROMA_BINS = (8, 2, 3)  # hue, saturation, value
 _GREY_BINS = 4
 
 
-def colour_histogram(crop_bgr: np.ndarray) -> np.ndarray | None:
+def colour_histogram(
+    crop_bgr: np.ndarray, visible: np.ndarray | None = None,
+) -> np.ndarray | None:
     """Colour histogram of a subject crop: upper and lower half, each summing to 1.
 
     The sides (15 % each) are cut off to keep less background. Coloured pixels are
     binned by hue, saturation and value, grey ones by value only.
+    A visibility mask excludes overlapping subjects. Each half must retain
+    at least 25% of its pixels after trimming the sides.
     """
     height, width = crop_bgr.shape[:2]
     side = int(width * 0.15)
     crop = crop_bgr[:, side:width - side]
     if crop.shape[0] < 4 or crop.shape[1] < 2:
         return None
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV).reshape(crop.shape[0], -1, 3).astype(np.int32)
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    masks = (None, None)
+    if visible is not None:
+        masks = np.split(visible[:, side:width - side], [hsv.shape[0] // 2])
     halves = []
-    for part in (hsv[: crop.shape[0] // 2], hsv[crop.shape[0] // 2:]):
-        h, s, v = part[..., 0].ravel(), part[..., 1].ravel(), part[..., 2].ravel()
+    for part, mask in zip(np.split(hsv, [hsv.shape[0] // 2]), masks):
+        if mask is not None:
+            if np.count_nonzero(mask) < 0.25 * mask.size:
+                return None
+            part = part[mask]
+        h, s, v = part.reshape(-1, 3).astype(np.int32).T
         chroma = s >= _SATURATION_MIN
         nh, ns, nv = _CHROMA_BINS
         hb = h[chroma] * nh // 180
