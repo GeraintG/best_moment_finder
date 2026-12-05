@@ -11,6 +11,12 @@ mid-analysis can reopen the page and still get the result.
 Uploads are copied into input/ like the Gradio app's, so they also show up in the
 Testing panel and in app.py. Results are the usual output/<video>_moments_<time>/
 folders written by moment_finder.run().
+
+Public mode (MOMENT_FINDER_PUBLIC=1, set by the Hugging Face Space's Dockerfile): the
+Testing panel and its input/ endpoints are off, so visitors never see each other's
+uploads; replacing a video also deletes the uploaded file; rejected uploads are not
+kept. MOMENT_FINDER_MAX_UPLOAD_MB caps the upload size (default 2048), and
+MOMENT_FINDER_DEVICE=cpu turns off the GPU.
 """
 from __future__ import annotations
 
@@ -19,6 +25,7 @@ import csv
 import functools
 import json
 import mimetypes
+import os
 import queue
 import re
 import shutil
@@ -35,15 +42,16 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import cv2
 
-from live_photo import (LIVE_PHOTO_STILL_EXTENSIONS, MOTION_PHOTO_EXTENSIONS, PHOTO_EXTENSIONS,
-                        VIDEO_EXTENSIONS, describe, is_motion_photo, prepare_source)
+from live_photo import (LIVE_PHOTO_STILL_EXTENSIONS, MOTION_CACHE_DIR, MOTION_PHOTO_EXTENSIONS,
+                        PHOTO_EXTENSIONS, VIDEO_EXTENSIONS, describe, is_motion_photo, prepare_source)
 from subject_detector import DETECTION_CONFIDENCE, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 
 WEB_DIR = PROJECT_DIR / "web"
 CACHE_DIR = OUTPUT_DIR / "_web"  # video thumbnails and subject crops shown on the page
 REJECTED_DIR = INPUT_DIR / "_rejected"  # uploads that held no usable video, kept for checking
 UPLOAD_EXTENSIONS = VIDEO_EXTENSIONS | MOTION_PHOTO_EXTENSIONS | LIVE_PHOTO_STILL_EXTENSIONS
-MAX_UPLOAD_BYTES = 2 * 1024 ** 3
+PUBLIC = os.environ.get("MOMENT_FINDER_PUBLIC") == "1"
+MAX_UPLOAD_BYTES = int(os.environ.get("MOMENT_FINDER_MAX_UPLOAD_MB", "2048")) * 1024 ** 2
 PRESETS = {
     "balanced": "Balanced",
     "clear-subject": "Clear subject",
@@ -103,7 +111,13 @@ def list_input_files() -> list[str]:
 
 @functools.lru_cache(maxsize=1)
 def devices() -> tuple[str, str]:
-    """(YOLO device, aesthetic device): the GPU when PyTorch can use one."""
+    """(YOLO device, aesthetic device): the GPU when PyTorch can use one.
+
+    MOMENT_FINDER_DEVICE=cpu forces the CPU (the Hugging Face Space sets it: on ZeroGPU
+    the GPU exists only inside @spaces.GPU calls, never in this background worker).
+    """
+    if os.environ.get("MOMENT_FINDER_DEVICE") == "cpu":
+        return ("cpu", "cpu")
     import torch
     return ("0", "cuda") if torch.cuda.is_available() else ("cpu", "cpu")
 
@@ -179,6 +193,16 @@ def remove_output_directory(path: Path, parent: Path) -> None:
         shutil.rmtree(target)
 
 
+def remove_upload(record: dict) -> None:
+    """Public mode: delete the uploaded file and a motion photo's extracted video too."""
+    source = Path(record["source"]).resolve()
+    if source.parent == INPUT_DIR.resolve() and source.is_file():
+        source.unlink()
+    video = Path(record["video"]).resolve()
+    if video.parent.parent == MOTION_CACHE_DIR.resolve() and video.parent.is_dir():
+        shutil.rmtree(video.parent)  # input/.motion/<hash>/ holds this one extracted video
+
+
 def cleanup_work(record: dict):
     def work(job: dict) -> dict:
         # A single worker runs this after any already-running scan/analysis has exited.
@@ -187,6 +211,8 @@ def cleanup_work(record: dict):
         for path in record.get("outputs", []):
             remove_output_directory(Path(path), OUTPUT_DIR)
         remove_output_directory(CACHE_DIR / record["id"], CACHE_DIR)
+        if PUBLIC:
+            remove_upload(record)
         with LOCK:
             for job_id, previous in list(JOBS.items()):
                 if previous["video_id"] == record["id"] and previous["kind"] != "cleanup":
@@ -527,7 +553,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_file(target)
 
     def api_get(self, path: str):
+        if path == "/api/config":
+            return self.send_json({"public": PUBLIC, "max_upload_mb": MAX_UPLOAD_BYTES // 1024 ** 2})
         if path == "/api/inputs":
+            if PUBLIC:
+                return self.fail("The input folder is not available on the public demo.", 403)
             return self.send_json({"files": list_input_files()})
         if path.startswith("/api/jobs/"):
             with LOCK:
@@ -548,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/upload":
                 return self.upload()
             if path == "/api/inputs/use":
+                if PUBLIC:
+                    return self.fail("The input folder is not available on the public demo.", 403)
                 name = str(self.read_json().get("name") or "")
                 target = (INPUT_DIR / name).resolve()
                 if not name or target.parent != INPUT_DIR.resolve() or not target.is_file():
@@ -595,7 +627,8 @@ class Handler(BaseHTTPRequestHandler):
                              "an iPhone Live Photo (.MOV) or an Android motion photo (.jpg).")
         if length <= 0 or length > MAX_UPLOAD_BYTES:
             self.close_connection = True
-            return self.fail("The file is empty or larger than 2 GB.", 413 if length > 0 else 400)
+            return self.fail(f"The file is empty or larger than {MAX_UPLOAD_BYTES // 1024 ** 2} MB.",
+                             413 if length > 0 else 400)
         INPUT_DIR.mkdir(parents=True, exist_ok=True)
         destination = INPUT_DIR / safe_upload_name(name)
         remaining = length
@@ -617,9 +650,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             record = register_video(destination, Path(name).name)
         except ValueError as error:
-            REJECTED_DIR.mkdir(parents=True, exist_ok=True)
-            destination.replace(REJECTED_DIR / destination.name)
-            print(f"  rejected, kept as {REJECTED_DIR / destination.name}: {error}", flush=True)
+            if PUBLIC:  # a visitor's photo: do not keep it
+                destination.unlink(missing_ok=True)
+                print(f"  rejected and deleted: {error}", flush=True)
+            else:
+                REJECTED_DIR.mkdir(parents=True, exist_ok=True)
+                destination.replace(REJECTED_DIR / destination.name)
+                print(f"  rejected, kept as {REJECTED_DIR / destination.name}: {error}", flush=True)
             if details and not details["video_bytes"]:
                 return self.fail(no_video_message(Path(name).name, phone))
             return self.fail(str(error))

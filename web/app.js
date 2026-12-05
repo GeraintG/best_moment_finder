@@ -48,6 +48,7 @@
     playing: false,
     error: '',
     inputs: null,          // files in input/ for the Testing panel
+    publicDemo: false,     // true on the Hugging Face Space: no Testing panel
     replaceVideoId: null,  // kept when Choose another video opens an empty upload page
     pendingCleanup: [],   // retired only after another video was successfully registered
   };
@@ -141,13 +142,14 @@
           </div>
         </details>
         <div id="sec-analyze" class="step"></div>
-        <details class="fold" id="testing" ${state.testOpen ? 'open' : ''}>
+        ${state.publicDemo ? '' : `<details class="fold" id="testing" ${state.testOpen ? 'open' : ''}>
           <summary>Testing ${icon.chevron}</summary>
           <div class="fold-body stack" id="sec-testing"></div>
-        </details>
+        </details>`}
       </main>`;
     app.querySelector('#adv').addEventListener('toggle', (e) => { state.advOpen = e.target.open; });
-    app.querySelector('#testing').addEventListener('toggle', (e) => {
+    const testing = app.querySelector('#testing');
+    if (testing) testing.addEventListener('toggle', (e) => {
       state.testOpen = e.target.open;
       if (state.testOpen && state.inputs === null) loadInputs();
     });
@@ -648,6 +650,9 @@
 
   async function start() {
     restore();
+    try {
+      state.publicDemo = Boolean((await api('/api/config')).public);
+    } catch (error) { /* an older server without /api/config: keep the Testing panel */ }
     if (state.video) {
       try {
         const fresh = await api('/api/videos/' + state.video.id);
