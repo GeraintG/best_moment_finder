@@ -100,6 +100,59 @@ A subject that leaves the frame and comes back to about the same spot within
 If one subject still shows up as several entries, click all of them to treat them as
 one subject (click again to remove).
 
+## Mobile web page (demo from a phone)
+
+`web_server.py` serves the page in `web/` (settings, progress, results) and runs the
+same pipeline as the Gradio app. It needs nothing beyond the project's environment.
+
+```powershell
+python web_server.py              # or: python web_server.py --port 9000
+```
+
+It prints `http://localhost:8000` and one `http://<IP>:8000` per network card; open
+the second on a phone that is on the same network.
+
+- **Network.** Campus Wi-Fi usually blocks one device from reaching another. Connect
+  the laptop to the phone's hotspot (or turn on Windows Mobile hotspot and connect the
+  phone to it), then use the address printed for that network.
+- **Firewall.** The first time, Windows asks whether Python may accept connections:
+  allow it on private networks. Without that, the phone times out.
+- **Flow.** Step 1 records or picks a video (uploads go to `input/`). Step 2 chooses
+  Entire scene or Find subjects; Find subjects scans the video and shows the subjects
+  two per row (tap several if one person appears as several entries). Step 3 is the
+  ranking preference. Advanced holds the sampling settings, Testing picks a file
+  already in `input/`. Analyze opens a progress page, then the results with a
+  download button per frame and the scores under Advanced · Scores.
+- **Jobs.** Scans and analyses run one at a time in a background worker, and the page
+  polls for progress, so a phone that locks mid-analysis can reopen the page. Jobs
+  live in memory: restarting the server forgets them (result folders stay in
+  `output/`). Thumbnails and subject crops for the page go to `output/_web/`.
+- **iPhone Live Photos.** Safari uploads only the still image of a Live Photo. In
+  Photos, open it, tap Share, choose **Save as Video**, and upload that video.
+- **Saving results on iPhone.** Download image saves to the Files app; to put a frame
+  in Photos, tap it to open it full size, then press and hold it.
+
+## Live Photos and motion photos
+
+`live_photo.py` turns photo-style clips into a video before anything else runs
+(`prepare_source()` is called by both `moment_finder.py` and `app.py`).
+
+- **iPhone Live Photo.** Copied to Windows it is two files, for example
+  `IMG_1234.HEIC` (the still) and `IMG_1234.MOV` (about 3 s of video). The `.MOV`
+  is an ordinary video: upload it in **Upload video** or put it in `input/`. On the
+  command line a `.HEIC` is replaced by the `.MOV` with the same name in the same
+  folder. Portrait clips come out upright because OpenCV applies the rotation
+  stored in the video.
+- **Android motion photo** (Google Motion Photos such as `PXL_*.MP.jpg` or
+  `MVIMG_*.jpg`, Samsung Motion photo). One `.jpg` with an MP4 appended after the
+  image. Use the **Motion photo** tab, put the `.jpg` in `input/` (it is listed only
+  if it holds a video), or run `python moment_finder.py PXL_1234.MP.jpg`. The MP4
+  is cut out to `input/.motion/<hash>/<photo name>.mp4`, extracted once and reused,
+  and the output folder is named after the photo.
+
+These clips are short: with the default 0.333 s sample interval a 3 s Live Photo
+gives about nine candidate frames.
+
 ## Subjects: people, animals and vehicles
 
 The app serves casual phone videos, so it follows the usual main subjects of those

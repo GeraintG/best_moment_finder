@@ -41,6 +41,7 @@ import torch
 from PIL import Image
 
 from baseline_exports import save_baselines, start_ffmpeg_thumbnail
+from live_photo import prepare_source
 from subject_detector import SubjectDetector, INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from target_metrics import PRESET_WEIGHTS, score_candidates, tenengrad_sharpness
 
@@ -167,6 +168,8 @@ def run(args):
     source = source.resolve()
     if not source.is_file():
         raise FileNotFoundError(f'Video not found: {source}')
+    # iPhone Live Photo .HEIC -> its .MOV; Android motion photo .jpg -> its embedded MP4.
+    source = prepare_source(source)
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
         raise ValueError(f'Cannot open video: {source}')
@@ -365,7 +368,7 @@ def run(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('input', help='Video filename in input/, or explicit path')
+    parser.add_argument('input', help='Video, Live Photo (.MOV/.HEIC) or motion photo (.jpg) in input/, or explicit path')
     parser.add_argument('--output', help='New output directory (must not already exist)')
     parser.add_argument('--model', default='yolo26s.pt')
     parser.add_argument('--device', default='cpu', help='YOLO device, e.g. cpu or mps')

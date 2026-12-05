@@ -13,9 +13,11 @@ RECOMMEND_MIN_SIZE = 0.05  # 75th-percentile box area / frame area
 RECOMMEND_MIN_SECONDS = 0.5
 
 
-def scan_subjects(source, model, device, confidence):
+def scan_subjects(source, model, device, confidence, progress=None):
+    """progress, if given, is called as progress(frames_done, total_frames) every 15 frames."""
     capture = cv2.VideoCapture(str(source))
     fps = capture.get(cv2.CAP_PROP_FPS)
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     detector = SubjectDetector(model=model, confidence=confidence, device=device)
     tracks = {}
     index = 0
@@ -56,6 +58,8 @@ def scan_subjects(source, model, device, confidence):
                     track['preview'] = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
                     track['preview_quality'] = quality
         index += 1
+        if progress is not None and index % 15 == 0:
+            progress(index, total_frames)
     capture.release()
     for track_id, track in tracks.items():
         track['id'] = track_id

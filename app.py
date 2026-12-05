@@ -12,6 +12,7 @@ from pathlib import Path
 import gradio as gr
 import torch
 
+from live_photo import MOTION_PHOTO_EXTENSIONS, is_motion_photo, prepare_source
 from subject_detector import INPUT_DIR, OUTPUT_DIR, PROJECT_DIR
 from moment_finder import run
 from subject_preview import scan_subjects
@@ -57,7 +58,7 @@ def list_input_videos() -> list[str]:
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
     return sorted(
         (path.name for path in INPUT_DIR.iterdir()
-         if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS),
+         if path.is_file() and (path.suffix.lower() in VIDEO_EXTENSIONS or is_motion_photo(path))),
         key=str.casefold,
     )
 
@@ -70,26 +71,31 @@ def refresh_input_choices():
 def _safe_uploaded_name(upload_path: Path) -> str:
     stem = "".join(char if char.isalnum() or char in "-_" else "_" for char in upload_path.stem)
     stem = stem.strip("_") or "uploaded_video"
-    suffix = upload_path.suffix.lower() if upload_path.suffix.lower() in VIDEO_EXTENSIONS else ".mp4"
+    allowed = VIDEO_EXTENSIONS | MOTION_PHOTO_EXTENSIONS
+    suffix = upload_path.suffix.lower() if upload_path.suffix.lower() in allowed else ".mp4"
     return f"{stem}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{suffix}"
 
 
-def _resolve_source(source_mode: str, uploaded_video: str | None, input_video: str | None) -> Path:
+def _resolve_source(source_mode: str, uploaded_video: str | None, input_video: str | None,
+                    motion_photo: str | None = None) -> Path:
+    """Copy an upload into input/ and return a video path (a motion photo's video is extracted)."""
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    if source_mode == "upload":
-        if not uploaded_video:
-            raise ValueError("Upload a video before starting the analysis.")
-        uploaded_path = Path(uploaded_video)
+    if source_mode in ("upload", "motion"):
+        upload = uploaded_video if source_mode == "upload" else motion_photo
+        if not upload:
+            what = "a video" if source_mode == "upload" else "a motion photo"
+            raise ValueError(f"Upload {what} before starting the analysis.")
+        uploaded_path = Path(upload)
         if not uploaded_path.is_file():
-            raise FileNotFoundError(f"Uploaded video is unavailable: {uploaded_path}")
+            raise FileNotFoundError(f"Uploaded file is unavailable: {uploaded_path}")
         # One copy per upload, even if a stopped scan already copied it.
         copied = _UPLOAD_COPIES.get(str(uploaded_path))
-        if copied is not None and copied.is_file():
-            return copied
-        destination = INPUT_DIR / _safe_uploaded_name(uploaded_path)
-        shutil.copy2(uploaded_path, destination)
-        _UPLOAD_COPIES[str(uploaded_path)] = destination.resolve()
-        return destination.resolve()
+        if copied is None or not copied.is_file():
+            copied = INPUT_DIR / _safe_uploaded_name(uploaded_path)
+            shutil.copy2(uploaded_path, copied)
+            copied = copied.resolve()
+            _UPLOAD_COPIES[str(uploaded_path)] = copied
+        return prepare_source(copied)
 
     if not input_video:
         raise ValueError("Choose a video from the input folder before starting the analysis.")
@@ -97,7 +103,7 @@ def _resolve_source(source_mode: str, uploaded_video: str | None, input_video: s
     input_root = INPUT_DIR.resolve()
     if source.parent != input_root or not source.is_file():
         raise ValueError("The selected input-folder video is invalid.")
-    return source
+    return prepare_source(source)
 
 
 def _optional_positive(value, label: str) -> float | None:
@@ -156,18 +162,20 @@ def _score_table_html(rows: list[list[object]]) -> str:
     )
 
 
-def _source_key(source_mode, uploaded_video, input_video):
+def _source_key(source_mode, uploaded_video, input_video, motion_photo=None):
     """Identify the video currently chosen in the UI (before any copy into input/)."""
     if source_mode == 'upload':
         return ('upload', str(uploaded_video)) if uploaded_video else None
+    if source_mode == 'motion':
+        return ('motion', str(motion_photo)) if motion_photo else None
     return ('folder', str(input_video)) if input_video else None
 
 
-def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, cache):
+def preview_subjects(source_mode, uploaded_video, input_video, motion_photo, yolo_device, cache):
     """Scan the chosen video for subjects (runs when the user clicks Find subjects)."""
     cache = dict(cache or {})
     empty = (None, None, [], [], SCENE_LABEL, gr.update(visible=False), cache)
-    key = _source_key(source_mode, uploaded_video, input_video)
+    key = _source_key(source_mode, uploaded_video, input_video, motion_photo)
     if key is None:
         gr.Warning('Choose a video first.')
         return empty
@@ -176,7 +184,7 @@ def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, cach
     scan = cache.get(cache_key)
     if scan is None:
         try:
-            source = _resolve_source(source_mode, uploaded_video, input_video)
+            source = _resolve_source(source_mode, uploaded_video, input_video, motion_photo)
             scan = scan_subjects(source, str(PROJECT_DIR / 'yolo26s.pt'), yolo_device, DETECTION_CONFIDENCE)
         except Exception as error:
             # Clear the scan so Analyze can never fall back to the previous video.
@@ -195,6 +203,13 @@ def preview_subjects(source_mode, uploaded_video, input_video, yolo_device, cach
         return [(track['preview'], f"{track['label']} {track['id']} · {track['seconds']:.1f}s") for track in tracks]
     return (scan, None, gallery_items(recommended), gallery_items(more), SCENE_LABEL,
             gr.update(visible=bool(more)), cache)
+
+
+def check_motion_photo(path):
+    """Warn right after upload when a .jpg holds no video."""
+    if path and not is_motion_photo(path):
+        gr.Warning(f'{Path(path).name} has no embedded video. Upload a motion photo '
+                   '(Motion photo / Top Shot turned on when it was taken).')
 
 
 def reset_subjects():
@@ -227,6 +242,7 @@ def analyze_video(
     source_mode,
     uploaded_video,
     input_video,
+    motion_photo,
     yolo_device,
     aesthetic_device,
     sample_seconds,
@@ -254,14 +270,14 @@ def analyze_video(
         if ranking_preset not in PRESET_LABELS:
             raise ValueError("Choose a valid ranking preference.")
 
-        current = _source_key(source_mode, uploaded_video, input_video)
+        current = _source_key(source_mode, uploaded_video, input_video, motion_photo)
         if current is None:
             raise ValueError('Choose a video before starting the analysis.')
         scene = selected_subject is None
         if scene:
             # Entire scene needs no subject scan; reuse a finished one's copied source if present.
             scan_ok = scan is not None and scan.get('origin') == current
-            source = Path(scan['source']) if scan_ok else _resolve_source(source_mode, uploaded_video, input_video)
+            source = Path(scan['source']) if scan_ok else _resolve_source(source_mode, uploaded_video, input_video, motion_photo)
             scan = None
         else:
             if scan is None or scan.get('origin') != current:
@@ -332,12 +348,21 @@ def build_app() -> gr.Blocks:
                             sources=["upload"],
                             show_label=False,
                         )
+                        gr.Markdown("iPhone Live Photo: upload its **.MOV** file (the .HEIC is only the still image).")
+                    with gr.Tab("Motion photo") as motion_tab:
+                        motion_photo = gr.File(
+                            label="Motion photo (.jpg)",
+                            file_types=sorted(MOTION_PHOTO_EXTENSIONS),
+                            type="filepath",
+                        )
+                        gr.Markdown("Android motion photo (Google Motion Photos, Samsung Motion photo). "
+                                    "The video stored inside the .jpg is analysed.")
                     with gr.Tab("Input folder") as folder_tab:
                         input_video = gr.Dropdown(
                             choices=input_choices,
                             value=None,
                             label="Video in input/",
-                            info="Choose an existing video from the project's input folder.",
+                            info="Choose a video or motion photo from the project's input folder.",
                         )
                         refresh_button = gr.Button("Refresh input folder", variant="secondary")
 
@@ -407,17 +432,21 @@ def build_app() -> gr.Blocks:
 
         upload_tab.select(lambda: "upload", outputs=source_mode, queue=False)
         folder_tab.select(lambda: "folder", outputs=source_mode, queue=False)
+        motion_tab.select(lambda: "motion", outputs=source_mode, queue=False)
+        motion_photo.change(check_motion_photo, inputs=motion_photo, queue=False)
         refresh_button.click(refresh_input_choices, outputs=input_video, queue=False)
         preview_outputs = [scan_state, selected_subject, subjects, more_subjects, subject_label, more_section]
         # Choosing a video no longer scans; it just resets the subject choice to Entire scene.
         uploaded_video.change(reset_subjects, outputs=preview_outputs, queue=False)
         input_video.change(reset_subjects, outputs=preview_outputs, queue=False)
         upload_tab.select(reset_subjects, outputs=preview_outputs, queue=False)
+        motion_tab.select(reset_subjects, outputs=preview_outputs, queue=False)
+        motion_photo.change(reset_subjects, outputs=preview_outputs, queue=False)
         folder_tab.select(lambda: (*reset_subjects(), None), outputs=preview_outputs + [input_video], queue=False)
         # The scan reuses the per-session cache, so clicking again for the same video is instant.
         find_subjects.click(
             preview_subjects,
-            inputs=[source_mode, uploaded_video, input_video, yolo_device, scan_cache],
+            inputs=[source_mode, uploaded_video, input_video, motion_photo, yolo_device, scan_cache],
             outputs=preview_outputs + [scan_cache],
         )
         subjects.select(select_recommended, inputs=[scan_state, selected_subject], outputs=[selected_subject, subject_label])
@@ -430,6 +459,7 @@ def build_app() -> gr.Blocks:
                 source_mode,
                 uploaded_video,
                 input_video,
+                motion_photo,
                 yolo_device,
                 aesthetic_device,
                 sample_seconds,

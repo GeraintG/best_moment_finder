@@ -1,0 +1,130 @@
+"""Accept Live Photos and motion photos as input videos.
+
+iPhone Live Photo
+    Copied to Windows it is two files: IMG_1234.HEIC (the still image) and
+    IMG_1234.MOV (about 3 s of video). The .MOV is an ordinary video and is
+    analysed as it is. The .HEIC holds no video, so it is swapped for the .MOV
+    with the same name in the same folder.
+
+Android motion photo
+    One JPEG with an MP4 appended after the image data (Google "Motion Photos",
+    e.g. PXL_*.MP.jpg or MVIMG_*.jpg; Samsung "Motion photo"). The MP4 is cut out
+    into input/.motion/ and that file is analysed.
+
+prepare_source() turns any accepted input into a video path that OpenCV and
+FFmpeg can open; ordinary videos are returned unchanged.
+"""
+from __future__ import annotations
+
+import hashlib
+import struct
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent
+MOTION_CACHE_DIR = PROJECT_DIR / "input" / ".motion"
+
+MOTION_PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
+LIVE_PHOTO_STILL_EXTENSIONS = {".heic", ".heif"}
+
+
+def _mp4_end(data: bytes, start: int) -> int | None:
+    """Walk the top-level MP4 boxes from ``start``.
+
+    Returns the offset just past the last box when they form a video file
+    (ftyp first, then moov and mdat somewhere), otherwise None. Bytes after the
+    last valid box, such as Samsung's trailer, are left out.
+    """
+    size_total = len(data)
+    position = start
+    kinds = []
+    while position + 8 <= size_total:
+        size, kind = struct.unpack_from(">I4s", data, position)
+        header = 8
+        if size == 1:  # 64-bit box size follows the type
+            if position + 16 > size_total:
+                break
+            size = struct.unpack_from(">Q", data, position + 8)[0]
+            header = 16
+        elif size == 0:  # box runs to the end of the file
+            size = size_total - position
+        if size < header or position + size > size_total or not all(32 < b < 127 for b in kind):
+            break
+        kinds.append(kind)
+        position += size
+    if kinds and kinds[0] == b"ftyp" and b"moov" in kinds and b"mdat" in kinds:
+        return position
+    return None
+
+
+def find_embedded_mp4(data: bytes) -> tuple[int, int] | None:
+    """Return (start, end) of the MP4 inside a JPEG motion photo, or None."""
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    index = data.find(b"ftyp", 6)
+    while index != -1:
+        end = _mp4_end(data, index - 4)
+        if end is not None:
+            return index - 4, end
+        index = data.find(b"ftyp", index + 1)
+    return None
+
+
+def is_motion_photo(path: str | Path) -> bool:
+    path = Path(path)
+    if path.suffix.lower() not in MOTION_PHOTO_EXTENSIONS or not path.is_file():
+        return False
+    return find_embedded_mp4(path.read_bytes()) is not None
+
+
+def extract_motion_video(path: str | Path, cache_dir: str | Path = MOTION_CACHE_DIR) -> Path:
+    """Write the video of a motion photo to cache_dir and return its path.
+
+    The folder name is a hash of the video bytes, so the same photo is extracted
+    once and two photos with the same file name never overwrite each other. The
+    file keeps the photo's name, so output folders are named after the photo.
+    """
+    path = Path(path)
+    data = path.read_bytes()
+    found = find_embedded_mp4(data)
+    if found is None:
+        raise ValueError(
+            f"{path.name} has no embedded video. Only motion photos can be analysed "
+            "(Android Motion photo / Top Shot turned on when the picture was taken)."
+        )
+    start, end = found
+    video = data[start:end]
+    destination = Path(cache_dir) / hashlib.sha1(video).hexdigest()[:12] / f"{path.stem}.mp4"
+    if not destination.is_file() or destination.stat().st_size != len(video):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_suffix(".part")
+        partial.write_bytes(video)
+        partial.replace(destination)
+    return destination.resolve()
+
+
+def _live_photo_video(still: Path) -> Path | None:
+    """The .MOV next to an iPhone Live Photo still, matched by file name."""
+    for candidate in still.parent.iterdir():
+        if candidate.stem == still.stem and candidate.suffix.lower() == ".mov" and candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def prepare_source(path: str | Path, cache_dir: str | Path = MOTION_CACHE_DIR) -> Path:
+    """Return a video path for a video, Live Photo still or motion photo."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix in LIVE_PHOTO_STILL_EXTENSIONS:
+        video = _live_photo_video(path)
+        if video is None:
+            raise ValueError(
+                f"{path.name} is the still image of an iPhone Live Photo and holds no video. "
+                f"Use the .MOV file with the same name ({path.stem}.MOV) instead."
+            )
+        print(f"Live Photo: using {video.name} for {path.name}.", flush=True)
+        return video
+    if suffix in MOTION_PHOTO_EXTENSIONS:
+        video = extract_motion_video(path, cache_dir)
+        print(f"Motion photo: extracted the video of {path.name} to {video}.", flush=True)
+        return video
+    return path
