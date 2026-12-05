@@ -246,15 +246,19 @@ as before.
 2. While it is lost, its position and size do not change (all velocities are zero).
 3. GMC is not applied to lost tracks.
 4. For the first `MOVED_BOX_FRAMES` frames (15, 0.5 s) a lost track also keeps a
-   second copy of its box that does follow the camera (centre moved by GMC, size
-   unchanged). A detection may join the track through either box.
+   second copy of its box that keeps moving: the Kalman filter moves it at the
+   person's last speed and GMC moves it with the camera. A detection may join the
+   track through either box.
 
 In short: while a person is gone, the tracker assumes they are still where they
-were last seen; for half a second it also accepts them where the camera motion
-would have put them.
+were last seen; for half a second it also accepts them where their own motion and
+the camera motion would have put them. Longer gaps are handled after the scan by
+[tracklet stitching](#tracklet-stitching-after-the-scan).
 
-Step 4 is for people who are hidden for a moment while the camera keeps moving, such
-as a student behind a classmate in `class1080p.mp4`. With steps 1-3 only, the frozen
+Step 4 is for people who are hidden for a moment while they or the camera keep
+moving, such as a student behind a classmate in `class1080p.mp4`. The measurements
+below are from an earlier version of step 4 whose copy only followed the camera
+(it did not keep the person's speed); they need to be re-run. With steps 1-3 only, the frozen
 box stayed behind as the camera moved, and that clip split into 29 entries (21 of
 them under 1 s). Ultralytics' own handling gave 21, and letting GMC move every lost
 box gave 17 but loses the second return in `person_in_out.mp4`.
@@ -289,12 +293,60 @@ more likely that two people who cross get each other's IDs.
 
 - The person must come back to about the same place in the frame. If the camera does
   not return to where it was, or the person has moved, they get a new ID (as before
-  the patch). Use multi-select to combine the entries.
+  the patch). Tracklet stitching joins many of these afterwards; otherwise use
+  multi-select to combine the entries.
 - It does not help at hard cuts in edited videos; see
   [Future work](#future-work-identity-across-hard-cuts-and-re-entries).
 - It relies on Ultralytics internals (`STrack.multi_predict`,
-  `BOTrack.multi_predict`, `byte_tracker.multi_gmc`, `matching.iou_distance`). Recheck it when
+  `BOTrack.multi_predict`, `byte_tracker.multi_gmc`, `matching.iou_distance`; stitching
+  reads `predictor.trackers[0].tracked_stracks` and `curr_feat`). Recheck it when
   `ultralytics==8.4.158` in `requirements.txt` is upgraded.
+
+## Tracklet stitching after the scan
+
+Someone who walks behind an obstacle for two seconds comes out far from where the
+lost track waits, so the tracker gives them a new ID. After the scan,
+`tracklet_stitching.py` looks at all track pieces at once and joins pieces that are
+the same subject. `subject_preview.py` calls it, so the subject list and
+`moment_finder.py` both see one entry with the ID of the first piece.
+
+A piece B is joined after a piece A only if all of these hold:
+
+| Rule | Value |
+|---|---|
+| Same class, and B starts after A's last frame (never on screen together) | - |
+| Gap between them | at most `MAX_GAP_SECONDS` (5 s) |
+| Height of A's last frames vs. B's first frames | within 2x |
+| Length of each piece | at least `MIN_FRAMES` (5) |
+| BoT-SORT ReID features, when available | cosine >= 0.6 (the same limit as `appearance_thresh` in `botsort_reid.yaml`) |
+
+Then clothing colour decides: an HSV histogram of the upper and lower half of the box
+(sides cut off, grey pixels binned by brightness only), averaged over a sample every
+5 frames of the piece. B is joined when the colours match at >= 0.85 (Bhattacharyya
+coefficient), or at >= 0.7 when B also appears where A was plausibly going: near A's
+last position, near where A's last speed would have taken it, or both at an edge of
+the frame (left and came back).
+
+Links are taken best first (colour, plus a bonus for position, minus a little per
+second of gap), each piece gets at most one piece before and one after, so chains
+such as A -> B -> C form.
+
+Why these choices:
+
+- **Colour, not ReID, decides.** BoT-SORT's ReID with `model: auto` compares YOLO's
+  own features, which measured as comparing framing more than people (see the table
+  in [Future work](#future-work-identity-across-hard-cuts-and-re-entries)). It is
+  used only to veto a link. Within one shot the framing barely changes, which is
+  where colour works; across hard cuts it does not, and stitching does not try.
+- **Strict thresholds.** A wrong join mixes two people and the app cannot split it;
+  a missed join leaves two entries that multi-select can combine.
+- **Cheap.** One histogram every 5 frames per piece and a comparison of pieces at
+  the end; no new model.
+
+Limits: two people in the same clothes who take turns on screen can be joined;
+someone who changes jacket while hidden is not. The thresholds are first estimates,
+checked with the unit tests on synthetic tracks; they still need to be measured on
+the test videos.
 
 ## Tests and checks
 
@@ -412,8 +464,9 @@ Measured on GPU:
   per piece, and load the model in the background when the app starts.
 - **A real person re-identification model** (e.g. OSNet) or face embeddings should
   separate people much better than SigLIP, at the cost of a new dependency.
-- **Re-entry in a different place** is the same grouping problem without cuts: group
-  tracks that are never on screen together by appearance.
+- **Re-entry in a different place** is the same grouping problem without cuts:
+  tracklet stitching now does this with clothing colour within one shot. A better
+  appearance model would let it join pieces further apart.
 - **Test clips to collect**: edited videos with cuts between people standing in the
   same spot, several people in similar clothes, and a person who leaves and comes back
   somewhere else in the frame.
